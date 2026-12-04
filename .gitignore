@@ -19,9 +19,14 @@ build/bin/
 frontend/dist/
 node_modules/
 data/
+bin/
+*.pbprofile
+*.sys
 
 # Environment / editor
 .env
+.env.*
+!.env.example
 .idea/
 .vscode/
 
