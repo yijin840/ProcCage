@@ -19,6 +19,12 @@ const (
 	dnsTypeA    = 1
 	dnsTypeAAAA = 28
 	dnsClassIN  = 1
+	// fakeTTL is how long a client may cache a synthesised A record. It is
+	// matched to how long a table row actually survives: an entry is only
+	// recycled once 4096 other names have been resolved, so a 1s TTL would make
+	// clients re-resolve constantly for no correctness gain, and each repeat
+	// costs a full scan of the slot array.
+	fakeTTL = 60
 )
 
 func (r *Relay) dnsLoop(conn *net.UDPConn) {
@@ -119,7 +125,14 @@ func (r *Relay) answerQuery(q []byte) []byte {
 		rr := make([]byte, 10)
 		binary.BigEndian.PutUint16(rr[0:2], dnsTypeA)
 		binary.BigEndian.PutUint16(rr[2:4], dnsClassIN)
-		binary.BigEndian.PutUint32(rr[4:8], 1) // TTL 1s: mappings can be evicted
+		// TTL matches the lifetime the table actually provides. A Fake-IP stays
+		// valid until 4096 distinct names have been seen, so a very short TTL
+		// only makes clients re-query constantly: each repeat walks the whole
+		// slot array and, once the table is full, can recycle the row a pending
+		// connection is about to use. 60s is short enough that a recycled entry
+		// is refreshed soon after, and long enough that a page load does not
+		// re-resolve every host repeatedly.
+		binary.BigEndian.PutUint32(rr[4:8], fakeTTL)
 		binary.BigEndian.PutUint16(rr[8:10], 4)
 		out = append(out, rr...)
 		a := make([]byte, 4)
@@ -133,10 +146,22 @@ func (r *Relay) answerQuery(q []byte) []byte {
 
 // fakeForHost returns the fake address for a host, sharing the allocator
 // counters with the hook so both sides agree on the mapping.
+//
+// Eviction is least-recently-used, matching the hook: a hit bumps the entry's
+// sequence, and a new mapping takes the first free slot or the entry with the
+// smallest sequence. A blind ring cursor would overwrite whatever slot came
+// next, which after a burst of lookups for other names can be the row just
+// handed to a connection that has not connected yet; the hook would then find
+// no hostname for the address and the relay would dial a bare 198.18.x.x.
 func (r *Relay) fakeForHost(host string) uint32 {
+	if host == "" || len(host) >= 255 {
+		return 0
+	}
 	m := r.shared
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	if !m.lockShared() {
+		return 0
+	}
+	defer m.unlockShared()
 	if m.state == nil {
 		return 0
 	}
@@ -144,28 +169,53 @@ func (r *Relay) fakeForHost(host string) uint32 {
 	for i := range m.state.fake {
 		s := &m.state.fake[i]
 		if s.inUse != 0 && cString(s.host[:]) == host {
+			s.seq = uint32(m.state.fakeClock + 1)
+			m.state.fakeClock++
 			return s.fake
 		}
 	}
 
-	idx := int(m.state.ringPos % fakeSlots)
-	if idx < 0 {
-		idx = 0
+	// Free slot first, otherwise the least recently used row.
+	idx := -1
+	for i := range m.state.fake {
+		if m.state.fake[i].inUse == 0 {
+			idx = i
+			break
+		}
 	}
-	m.state.ringPos++
+	if idx < 0 {
+		oldest := uint32(0)
+		for i := range m.state.fake {
+			if idx < 0 || m.state.fake[i].seq < oldest {
+				oldest = m.state.fake[i].seq
+				idx = i
+			}
+		}
+	}
+	if idx < 0 {
+		return 0
+	}
 
+	// Unsigned arithmetic: the counter is a signed int32 in the shared block
+	// and wraps negative in a long-running process, which would otherwise feed
+	// a negative value into the address computation below.
 	m.state.fakeSeq++
-	n := int(m.state.fakeSeq) % 131072 // 198.18.0.0/15 holds 131072 addresses
+	seq := uint32(m.state.fakeSeq)
+	n := seq % 131072 // 198.18.0.0/15 holds 131072 addresses
 	if n == 0 {
-		n = 1
+		n = 1 // 198.18.0.0 itself is never handed out
 	}
 	hostOrder := uint32(198)<<24 | uint32(18+n/65536)<<16 | uint32((n/256)%256)<<8 | uint32(n%256)
 	fake := bits.ReverseBytes32(hostOrder)
 
 	s := &m.state.fake[idx]
 	s.fake = fake
+	for i := range s.host {
+		s.host[i] = 0
+	}
 	copy(s.host[:], host)
-	s.seq = uint32(m.state.fakeSeq)
+	m.state.fakeClock++
+	s.seq = uint32(m.state.fakeClock)
 	s.inUse = 1
 	return fake
 }

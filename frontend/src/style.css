@@ -103,6 +103,21 @@ html { scrollbar-width: thin; scrollbar-color: #333c46 transparent; }
 .app-row:hover .remove-app { opacity: 1; }
 .remove-app:hover { color: #ff8f8f; background: #3a2a2e; }
 
+/* Launch/stop sits before the switch: it is an action on the process, while the
+   switch is the protection toggle, so the action reads first but stays visually
+   lighter than the switch. Fixed width keeps rows aligned whether the label is
+   "启动" or "停止". */
+.run-app {
+  flex: none; width: 34px; height: 20px; padding: 0; border-radius: 5px;
+  border: 1px solid #333c46; background: transparent; color: #9aa7b4;
+  font-size: 10px; line-height: 1; cursor: pointer;
+  transition: color .12s, border-color .12s, background .12s;
+}
+.run-app:hover:not(:disabled) { color: #d5dee7; border-color: #46525f; background: #242c35; }
+.run-app.running { color: #8fe3bd; border-color: #2c5c46; background: #1f2f2a; }
+.run-app.running:hover:not(:disabled) { color: #ff9f43; border-color: #6b4a25; background: #33291e; }
+.run-app:disabled { opacity: .5; cursor: default; }
+
 .switch { position: relative; width: 38px; height: 21px; border-radius: 12px; background: #3a434e; cursor: pointer; flex: none; transition: background .15s; }
 .switch.on { background: #2ecc71; }
 .switch.blocked { background: #f39c12; }
@@ -124,12 +139,15 @@ html { scrollbar-width: thin; scrollbar-color: #333c46 transparent; }
 .gear:hover { color: #fff; }
 .footer-actions { display: flex; align-items: center; gap: 12px; flex: none; }
 
-.page-head { display: flex; align-items: center; gap: 10px; font-size: 16px; font-weight: 600; padding: 4px 2px; }
+.page-head { display: flex; align-items: center; gap: 10px; font-size: 16px; font-weight: 600; padding: 2px; }
 .back { cursor: pointer; color: #9aa7b4; font-size: 18px; }
 .back:hover { color: #fff; }
 .version { margin-left: auto; font-size: 11px; color: #6b7785; font-weight: 400; }
 
-.field-card { background: #1e242c; border: 1px solid #2a313a; border-radius: 12px; padding: 13px; display: flex; flex-direction: column; gap: 12px; }
+/* Settings spacing: tighter than the main view. The cards carried 13px padding
+   and 12px inner gaps, which forced scrolling on a 320px-wide window even when
+   the content easily fit. */
+.field-card { background: #1e242c; border: 1px solid #2a313a; border-radius: 12px; padding: 11px 12px; display: flex; flex-direction: column; gap: 9px; }
 .field-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .field-label { font-size: 13px; color: #d5dee7; }
 .field-input { width: 66px; padding: 5px 8px; background: #12161b; border: 1px solid #333c46; border-radius: 6px; color: #e8edf2; font-size: 13px; text-align: center; outline: none; }
@@ -154,10 +172,10 @@ html { scrollbar-width: thin; scrollbar-color: #333c46 transparent; }
 .btn.quit { background: #4a2228; border-color: #4a2228; color: #ffb3b3; }
 .btn.quit:hover { background: #5c2a31; }
 
-.engine-card { background: #1e242c; border: 1px solid #2a313a; border-radius: 12px; padding: 12px; display: flex; flex-direction: column; }
+.engine-card { background: #1e242c; border: 1px solid #2a313a; border-radius: 12px; padding: 11px 12px; display: flex; flex-direction: column; }
 .engine-row { display: flex; align-items: center; gap: 7px; font-size: 12px; color: #cbd5df; }
 .engine-row .dot { width: 8px; height: 8px; }
-.engine-link { margin-top: 11px; padding-top: 11px; border-top: 1px solid #2a313a; text-align: center; font-size: 12px; color: #8b97a5; cursor: pointer; }
+.engine-link { margin-top: 9px; padding-top: 9px; border-top: 1px solid #2a313a; text-align: center; font-size: 12px; color: #8b97a5; cursor: pointer; }
 .engine-link:hover { color: #fff; }
 
 .error-bar { background: #4a2228; color: #ffb3b3; padding: 8px 11px; border-radius: 8px; font-size: 11px; }
@@ -187,8 +205,9 @@ html { scrollbar-width: thin; scrollbar-color: #333c46 transparent; }
 .brand-mark { width:30px; height:30px; display:block; }
 .brand .dot { width:7px; height:7px; margin-left:0; }
 
-/* Settings and add screens may scroll as a whole; they have no fixed inner list. */
-.view.scrollable { overflow-y: auto; overflow-x: hidden; }
+/* Settings and add screens may scroll as a whole; they have no fixed inner list.
+   Their gap is tighter than the main view to cut needless scroll. */
+.view.scrollable { overflow-y: auto; overflow-x: hidden; gap: 8px; }
 .proc-card { min-height: 80px; }
 
 /* Egress: the operator string is clamped to one line so it cannot push the card
@@ -203,6 +222,22 @@ html { scrollbar-width: thin; scrollbar-color: #333c46 transparent; }
 .egress-org { color:#9db3ab; }
 .egress-meta { margin-top:5px; color:#778e86; font-size:10px; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
 
+/* Node picker. The list scrolls on its own so a long group never turns the
+   whole settings page into one endless scroll. */
 .nodes-card { gap:7px; }
 .node-message { color:#89999d; font-size:10px; line-height:1.4; }
-.node-list { max-height:90px; overflow:auto; color:#bdc9c5; font-size:11px; line-height:1.7; overflow-wrap:anywhere; }
+.node-list { max-height:110px; overflow-y:auto; overflow-x:hidden; display:flex; flex-direction:column; gap:1px; }
+.node-item {
+  display:flex; align-items:center; gap:7px; padding:5px 7px; border-radius:7px;
+  cursor:pointer; font-size:12px; color:#bdc9c5; transition:background .12s, color .12s;
+}
+.node-item:hover { background:#252d36; color:#e8edf2; }
+.node-item.current { background:#1f2f2a; color:#8fe3bd; cursor:default; }
+.node-item.current:hover { background:#1f2f2a; color:#8fe3bd; }
+.node-dot { width:6px; height:6px; border-radius:50%; background:#4d5763; flex:none; }
+.node-item.current .node-dot { background:#2ecc71; box-shadow:0 0 6px #2ecc7188; }
+.node-name { flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.node-tag { flex:none; font-size:10px; color:#8b97a5; }
+.node-item.current .node-tag { color:#65dbab; }
+.node-hint { color:#77848f; font-size:10px; line-height:1.45; }
+.node-hint code { font-family:inherit; color:#9db3ab; background:#20272e; border-radius:4px; padding:0 4px; }

@@ -26,11 +26,44 @@
         <div class="field-row">
           <div class="field-label">锁定出口 IP</div>
           <div style="display:flex;gap:6px;align-items:center">
-            <span class="locked-value">未锁定</span>
+            <span class="locked-value">日本 · 东京</span>
             <button class="btn-small">重锁</button>
             <button class="btn-small">解锁</button>
           </div>
         </div>
+      </div>
+
+      <!-- Node card, ready state: dedicated group with members. -->
+      <div class="field-card nodes-card">
+        <div class="field-row">
+          <div class="field-label">ProcCage 专用节点</div>
+          <button class="btn-small">刷新</button>
+        </div>
+        <div class="node-list">
+          <div class="node-item current">
+            <span class="node-dot"></span>
+            <span class="node-name">🇯🇵 日本 01 · IEPL</span>
+            <span class="node-tag">当前</span>
+          </div>
+          <div class="node-item">
+            <span class="node-dot"></span>
+            <span class="node-name">🇸🇬 新加坡 02 · 中转</span>
+          </div>
+          <div class="node-item">
+            <span class="node-dot"></span>
+            <span class="node-name">🇺🇸 美国 03 · IPLC 高倍率专线</span>
+          </div>
+          <div class="node-item">
+            <span class="node-dot"></span>
+            <span class="node-name">🇭🇰 香港 04</span>
+            <span class="node-tag">切换中</span>
+          </div>
+          <div class="node-item">
+            <span class="node-dot"></span>
+            <span class="node-name">🇹🇼 台湾 05 · 家宽</span>
+          </div>
+        </div>
+        <div class="node-hint">只切换 <code>ProcCage-Node</code> 组 · 专用端口 7898</div>
       </div>
 
       <div class="field-card">
@@ -46,14 +79,6 @@
           <div class="field-label">开机静默启动</div>
           <div class="switch"></div>
         </div>
-      </div>
-
-      <div class="field-card nodes-card">
-        <div class="field-row">
-          <div class="field-label">Clash 可用节点</div>
-          <button class="btn-small">读取节点</button>
-        </div>
-        <div class="node-message">仅从本机读取，不修改现有节点选择</div>
       </div>
 
       <div class="engine-card">

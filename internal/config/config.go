@@ -9,14 +9,19 @@ import (
 
 // AppConfig 是 ProcCage 的持久化配置
 type AppConfig struct {
-	ClashPort    int      `json:"clash_port"`
-	LockedIP     string   `json:"locked_ip"`
-	LockedRegion string   `json:"locked_region"`
-	KillSwitch   bool     `json:"kill_switch"`
-	BlockUDP     bool     `json:"block_udp"`
-	BlockIPv6    bool     `json:"block_ipv6"`
-	SilentStart  bool     `json:"silent_start"`
-	Apps         []App    `json:"apps"`
+	ClashPort int `json:"clash_port"`
+	// NodePort is the dedicated listener opened by the Clash Verge extension
+	// script. 0 means "auto": try the well-known dedicated port, else fall back
+	// to ClashPort. A dedicated port is what lets ProcCage switch nodes without
+	// touching the group the user's other applications use.
+	NodePort     int    `json:"node_port"`
+	LockedIP     string `json:"locked_ip"`
+	LockedRegion string `json:"locked_region"`
+	KillSwitch   bool   `json:"kill_switch"`
+	BlockUDP     bool   `json:"block_udp"`
+	BlockIPv6    bool   `json:"block_ipv6"`
+	SilentStart  bool   `json:"silent_start"`
+	Apps         []App  `json:"apps"`
 }
 
 // App 是一个被托管的应用

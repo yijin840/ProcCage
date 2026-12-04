@@ -96,10 +96,10 @@ func TestSelectOnlyDedicatedGroupMember(t *testing.T) {
 		switch {
 		case r.URL.Path == "/proxies" && r.Method == "GET":
 			fmt.Fprint(w, `{"proxies":{"node-a":{"type":"Socks5"},"DIRECT":{"type":"Direct"}}}`)
-		case r.URL.Path == "/proxies/ProcCage" && r.Method == "GET":
+		case r.URL.Path == "/proxies/ProcCage-Node" && r.Method == "GET":
 			fmt.Fprint(w, `{"type":"Selector","all":["node-a","DIRECT"]}`)
-		case r.URL.Path == "/proxies/ProcCage" && r.Method == "PUT":
-			changed = "ProcCage"
+		case r.URL.Path == "/proxies/ProcCage-Node" && r.Method == "PUT":
+			changed = GroupName
 			w.WriteHeader(http.StatusNoContent)
 		default:
 			http.Error(w, "unexpected", 500)
@@ -116,8 +116,114 @@ func TestSelectOnlyDedicatedGroupMember(t *testing.T) {
 	if err := c.selectManaged("node-a"); err != nil {
 		t.Fatal(err)
 	}
-	if changed != "ProcCage" {
+	if changed != GroupName {
 		t.Fatal("dedicated group not selected")
+	}
+}
+
+// A missing dedicated group must produce a message that points at the extension
+// script, and must not attempt any write.
+func TestSelectRefusesWhenGroupMissing(t *testing.T) {
+	var put int
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/proxies" && r.Method == "GET":
+			fmt.Fprint(w, `{"proxies":{"node-a":{"type":"Socks5"}}}`)
+		case strings.HasPrefix(r.URL.Path, "/proxies/") && r.Method == "GET":
+			http.Error(w, `{"message":"not found"}`, http.StatusNotFound)
+		case r.Method == "PUT":
+			put++
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.Error(w, "unexpected", 500)
+		}
+	}))
+	defer s.Close()
+	c, _ := tcpClient(strings.TrimPrefix(s.URL, "http://"), "")
+	err := c.selectManaged("node-a")
+	if err == nil {
+		t.Fatal("selection must fail without the dedicated group")
+	}
+	if !strings.Contains(err.Error(), GroupName) {
+		t.Errorf("error should name the group, got %v", err)
+	}
+	if put != 0 {
+		t.Fatal("no write must happen when the group is missing")
+	}
+}
+
+// A group of the wrong type is not switchable and must be refused.
+func TestSelectRefusesNonSelectorGroup(t *testing.T) {
+	var put int
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/proxies" && r.Method == "GET":
+			fmt.Fprint(w, `{"proxies":{"node-a":{"type":"Socks5"}}}`)
+		case strings.HasPrefix(r.URL.Path, "/proxies/") && r.Method == "GET":
+			fmt.Fprint(w, `{"type":"URLTest","all":["node-a"]}`)
+		case r.Method == "PUT":
+			put++
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.Error(w, "unexpected", 500)
+		}
+	}))
+	defer s.Close()
+	c, _ := tcpClient(strings.TrimPrefix(s.URL, "http://"), "")
+	if err := c.selectManaged("node-a"); err == nil {
+		t.Fatal("non-selector group must be refused")
+	}
+	if put != 0 {
+		t.Fatal("no write must happen for a non-selector group")
+	}
+}
+
+// The user's own groups must never be addressed, even indirectly.
+func TestSelectNeverTouchesOtherGroups(t *testing.T) {
+	var touched []string
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		touched = append(touched, r.Method+" "+r.URL.Path)
+		switch {
+		case r.URL.Path == "/proxies" && r.Method == "GET":
+			fmt.Fprint(w, `{"proxies":{"node-a":{"type":"Socks5"}}}`)
+		case r.URL.Path == "/proxies/"+GroupName && r.Method == "GET":
+			fmt.Fprint(w, `{"type":"Selector","all":["node-a"]}`)
+		case r.URL.Path == "/proxies/"+GroupName && r.Method == "PUT":
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.Error(w, "unexpected", 500)
+		}
+	}))
+	defer s.Close()
+	c, _ := tcpClient(strings.TrimPrefix(s.URL, "http://"), "")
+	if err := c.selectManaged("node-a"); err != nil {
+		t.Fatal(err)
+	}
+	for _, call := range touched {
+		if call == "GET /proxies" {
+			continue // the node inventory is read-only and required
+		}
+		if !strings.Contains(call, "/proxies/"+GroupName) {
+			t.Fatalf("touched a group outside ProcCage scope: %s", call)
+		}
+	}
+}
+
+func TestSelectRejectsUnknownNode(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/proxies" && r.Method == "GET":
+			fmt.Fprint(w, `{"proxies":{"node-a":{"type":"Socks5"}}}`)
+		case strings.HasPrefix(r.URL.Path, "/proxies/") && r.Method == "GET":
+			fmt.Fprint(w, `{"type":"Selector","all":["node-a"]}`)
+		default:
+			http.Error(w, "unexpected", 500)
+		}
+	}))
+	defer s.Close()
+	c, _ := tcpClient(strings.TrimPrefix(s.URL, "http://"), "")
+	if err := c.selectManaged("does-not-exist"); err == nil {
+		t.Fatal("unknown node must be refused")
 	}
 }
 

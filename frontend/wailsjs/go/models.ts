@@ -52,6 +52,11 @@ export namespace main {
 	    egressSource: string;
 	    egressCheckedAt: string;
 	    egressError: string;
+	    nodeGroupReady: boolean;
+	    nodeCurrent: string;
+	    nodeMembers: string[];
+	    nodePort: number;
+	    nodeError: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new ViewState(source);
@@ -85,6 +90,11 @@ export namespace main {
 	        this.egressSource = source["egressSource"];
 	        this.egressCheckedAt = source["egressCheckedAt"];
 	        this.egressError = source["egressError"];
+	        this.nodeGroupReady = source["nodeGroupReady"];
+	        this.nodeCurrent = source["nodeCurrent"];
+	        this.nodeMembers = source["nodeMembers"];
+	        this.nodePort = source["nodePort"];
+	        this.nodeError = source["nodeError"];
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {

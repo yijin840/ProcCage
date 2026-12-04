@@ -9,6 +9,8 @@ export function ApplyState(arg1:string):Promise<void>;
 
 export function ConfigPath():Promise<string>;
 
+export function GetNodeGroup():Promise<main.ViewState>;
+
 export function GetState():Promise<main.ViewState>;
 
 export function LaunchApp(arg1:string):Promise<main.ViewState>;
@@ -32,6 +34,8 @@ export function RemoveApp(arg1:string):Promise<main.ViewState>;
 export function RunningApps():Promise<Array<string>>;
 
 export function ScanPreview(arg1:string,arg2:boolean):Promise<Array<string>>;
+
+export function SelectNode(arg1:string):Promise<main.ViewState>;
 
 export function SetConfig(arg1:Record<string, any>):Promise<main.ViewState>;
 

@@ -15,6 +15,7 @@ package relay
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"unsafe"
 
@@ -39,6 +40,7 @@ type mapEntry struct {
 	origAddr  uint32
 	origHost  [256]byte
 	inUse     int32
+	seq       uint32
 }
 
 // fakeSlot mirrors FakeSlot in the hook.
@@ -60,17 +62,68 @@ type sharedState struct {
 	blockIPv6  int32
 	fakeDNS    int32
 	fakeSeq    int32
-	ringPos    int32
+	fakeClock  int32
+	entrySeq   int32
 	entries    [maxEntries]mapEntry
 	fake       [fakeSlots]fakeSlot
 }
 
 // sharedMap owns the pagefile-backed section the hook maps into itself.
 type sharedMap struct {
-	mu     sync.Mutex
+	// mu serialises goroutines in this process.
+	mu sync.Mutex
+	// mutex is the named kernel mutex the hook also opens. It is the only
+	// object that actually serialises ProcCage against the injected processes:
+	// the hook lives in every managed process, so an in-process lock cannot
+	// exclude it. Field order of the shared block is read and written under
+	// this mutex on both sides.
+	mutex  windows.Handle
 	handle windows.Handle
 	view   unsafe.Pointer
 	state  *sharedState
+}
+
+// LockName is the named mutex the hook opens. It must match LOCK_NAME in the
+// hook source. It deliberately lives in the same (non-Global) namespace as
+// SharedMapName: a Global\ name needs SeCreateGlobalPrivilege, which an
+// unelevated tray process does not hold, so a mixed pair of names would have
+// the two sides locking different objects and exclude nothing.
+const LockName = "ProcCageHookMapLock"
+
+// lockShared takes the process lock and then the cross-process kernel mutex,
+// in that order, matching the hook. Returns false when the kernel mutex is
+// unavailable, in which case the caller must not touch the shared block.
+//
+// LockOSThread is mandatory, not defensive: a Windows mutex records its owner
+// as an OS thread, and ReleaseMutex fails with ERROR_NOT_OWNER if the goroutine
+// is scheduled onto a different thread between the wait and the release. Go is
+// free to move a goroutine at any preemption point, so the thread is pinned for
+// the whole critical section. Every early return must undo the pin, or the
+// goroutine leaks a locked thread for the lifetime of the process.
+func (m *sharedMap) lockShared() bool {
+	m.mu.Lock()
+	runtime.LockOSThread()
+	if m.mutex == 0 {
+		runtime.UnlockOSThread()
+		m.mu.Unlock()
+		return false
+	}
+	rc, err := windows.WaitForSingleObject(m.mutex, 5000)
+	if err != nil || (rc != windows.WAIT_OBJECT_0 && rc != windows.WAIT_ABANDONED) {
+		// WAIT_ABANDONED is treated as acquired: the previous owner died while
+		// holding the mutex, so ownership was transferred to us and the block
+		// is ours to read and repair.
+		runtime.UnlockOSThread()
+		m.mu.Unlock()
+		return false
+	}
+	return true
+}
+
+func (m *sharedMap) unlockShared() {
+	_ = windows.ReleaseMutex(m.mutex)
+	runtime.UnlockOSThread()
+	m.mu.Unlock()
 }
 
 func openSharedMap() (*sharedMap, error) {
@@ -89,7 +142,17 @@ func openSharedMap() (*sharedMap, error) {
 		windows.CloseHandle(h)
 		return nil, fmt.Errorf("映射共享内存失败: %w", err)
 	}
+	// The named mutex is what makes the block safe against the injected
+	// processes. Without it the relay and every hooked process would write the
+	// tables unsynchronised, so this failure is fatal rather than degraded.
+	mutex, err := windows.CreateMutex(nil, false, windows.StringToUTF16Ptr(LockName))
+	if err != nil {
+		_ = windows.UnmapViewOfFile(view)
+		windows.CloseHandle(h)
+		return nil, fmt.Errorf("创建共享内存互斥量失败: %w", err)
+	}
 	m := &sharedMap{
+		mutex:  mutex,
 		handle: h,
 		view:   viewPointer(view),
 		state:  (*sharedState)(viewPointer(view)),
@@ -109,9 +172,16 @@ func viewPointer(u uintptr) unsafe.Pointer {
 }
 
 func (m *sharedMap) close() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.view != nil {
 		_ = windows.UnmapViewOfFile(uintptr(m.view))
 		m.view = nil
+	}
+	m.state = nil
+	if m.mutex != 0 {
+		_ = windows.CloseHandle(m.mutex)
+		m.mutex = 0
 	}
 	if m.handle != 0 {
 		_ = windows.CloseHandle(m.handle)
@@ -120,31 +190,52 @@ func (m *sharedMap) close() {
 }
 
 // lookup finds the recorded destination for a client source port.
+//
+// The hook keeps at most one row per port and overwrites it in place, but a
+// race between a re-connect and the relay's release can still leave a recycled
+// row behind, so the newest sequence number wins rather than the first match.
 func (m *sharedMap) lookup(localPort uint16) (entry mapEntry, ok bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	if !m.lockShared() {
+		return mapEntry{}, false
+	}
+	defer m.unlockShared()
 	if m.state == nil {
 		return mapEntry{}, false
 	}
+	var best *mapEntry
 	for i := 0; i < maxEntries; i++ {
 		e := &m.state.entries[i]
-		if e.inUse != 0 && e.localPort == localPort {
-			return *e, true
+		if e.inUse == 0 || e.localPort != localPort {
+			continue
+		}
+		if best == nil || e.seq > best.seq {
+			best = e
 		}
 	}
-	return mapEntry{}, false
+	if best == nil {
+		return mapEntry{}, false
+	}
+	return *best, true
 }
 
-// release clears the slot so the port can be reused.
-func (m *sharedMap) release(localPort uint16) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+// release clears the slot recorded for (localPort, seq).
+//
+// The seq check is not optional. Source ports are recycled by the OS, and the
+// hook overwrites a row in place when the same port is reused for a new
+// destination, so clearing by port alone would delete the mapping a brand-new
+// connection had just registered and leave its bytes to be proxied to whatever
+// the slot happened to hold before.
+func (m *sharedMap) release(localPort uint16, seq uint32) {
+	if !m.lockShared() {
+		return
+	}
+	defer m.unlockShared()
 	if m.state == nil {
 		return
 	}
 	for i := 0; i < maxEntries; i++ {
 		e := &m.state.entries[i]
-		if e.inUse != 0 && e.localPort == localPort {
+		if e.inUse != 0 && e.localPort == localPort && e.seq == seq {
 			e.inUse = 0
 			return
 		}
@@ -153,8 +244,10 @@ func (m *sharedMap) release(localPort uint16) {
 
 // hostForFake recovers the hostname the hook recorded for a fake address.
 func (m *sharedMap) hostForFake(fake uint32) string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	if !m.lockShared() {
+		return ""
+	}
+	defer m.unlockShared()
 	if m.state == nil {
 		return ""
 	}
@@ -169,8 +262,10 @@ func (m *sharedMap) hostForFake(fake uint32) string {
 
 // setSwitches publishes the feature flags the hook reads before acting.
 func (m *sharedMap) setSwitches(port, dnsPort int, blockUDP, blockIPv6, fakeDNS bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	if !m.lockShared() {
+		return
+	}
+	defer m.unlockShared()
 	if m.state == nil {
 		return
 	}
@@ -184,8 +279,10 @@ func (m *sharedMap) setSwitches(port, dnsPort int, blockUDP, blockIPv6, fakeDNS 
 }
 
 func (m *sharedMap) setRelayNotReady() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	if !m.lockShared() {
+		return
+	}
+	defer m.unlockShared()
 	if m.state != nil {
 		m.state.relayReady = 0
 	}
