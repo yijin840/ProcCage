@@ -117,3 +117,27 @@ body {
 
 .remove-app { color:#82909d; background:none; border:0; cursor:pointer; font-size:17px; }
 .app-list { overflow-y:auto; }
+
+/* Keep window controls and the main actions visible even with long errors. */
+.header, .page-head { --wails-draggable: drag; flex: none; }
+.header-actions { display:flex; align-items:center; gap:8px; --wails-draggable: no-drag; }
+.window-close, .back { --wails-draggable: no-drag; display:grid; place-items:center; width:28px; height:28px; padding:0; border:0; border-radius:6px; background:transparent; color:#aab5c0; font-size:22px; line-height:1; cursor:pointer; }
+.window-close:hover, .back:hover { color:white; background:#3a4450; }
+.page-close { margin-left:auto; }
+.view { min-height:0; overflow-y:auto; overflow-x:hidden; }
+.view > * { flex-shrink:0; }
+.app-list, .proc-card { min-height:80px; flex:1 1 auto; }
+.empty-state { padding:30px 8px 20px; text-align:center; color:#a8b5c0; line-height:1.8; }
+.empty-state span { font-size:11px; color:#758491; }
+.add-row { color:#a8c9ba; }
+.error-bar { max-height:88px; overflow:auto; overflow-wrap:anywhere; line-height:1.4; }
+.error-bar summary { cursor:pointer; font-weight:600; }
+.error-bar div { padding-top:5px; }
+.btn.quit { flex:0 0 auto; width:100%; }
+
+.gear { border:0; background:transparent; }
+.exit-link { border:0; background:transparent; color:#b3bec9; cursor:pointer; font-size:12px; padding:4px; }
+.exit-link:hover { color:#ff9e9e; }
+.footer { padding-left:10px; padding-right:8px; }
+.footer-right { gap:5px; }
+.footer-label { font-size:11px; }
