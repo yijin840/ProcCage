@@ -18,6 +18,10 @@ export function GetState() {
   return window['go']['main']['App']['GetState']();
 }
 
+export function ListClashNodes() {
+  return window['go']['main']['App']['ListClashNodes']();
+}
+
 export function OpenConfigDir() {
   return window['go']['main']['App']['OpenConfigDir']();
 }

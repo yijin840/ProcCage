@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -18,7 +19,17 @@ func main() {
 		serve()
 		return
 	}
-	client := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 5 * time.Second}
+	transport := &http.Transport{Proxy: nil}
+	if raw := os.Getenv("PROCCAGE_POC_SOURCE_PORT"); raw != "" {
+		port, err := strconv.Atoi(raw)
+		if err != nil || port < 1 || port > 65535 {
+			fmt.Fprintln(os.Stderr, "invalid test source port")
+			os.Exit(2)
+		}
+		dialer := &net.Dialer{Timeout: 4 * time.Second, LocalAddr: &net.TCPAddr{Port: port}}
+		transport.DialContext = dialer.DialContext
+	}
+	client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
 	resp, err := client.Get("https://1.1.1.1/cdn-cgi/trace")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "request failed:", err)

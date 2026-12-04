@@ -24,3 +24,11 @@ func TestManagedPathsIncludesScannedHelpers(t *testing.T) {
 		t.Fatalf("unexpected paths: %v", paths)
 	}
 }
+
+func TestApplyStateDoesNotStartAfterQuit(t *testing.T) {
+	app := &App{}
+	app.closing.Store(true)
+	if err := app.ApplyState("online"); err == nil {
+		t.Fatal("rule update accepted after shutdown")
+	}
+}

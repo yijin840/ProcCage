@@ -162,3 +162,7 @@ body {
 .egress-main { margin-top:3px; font-size:16px; font-weight:600; letter-spacing:.02em; font-variant-numeric:tabular-nums; }
 .egress-detail { margin-top:3px; color:#bac8c2; font-size:11px; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
 .egress-meta { margin-top:5px; color:#778e86; font-size:10px; }
+
+.nodes-card { gap:7px; }
+.node-message { color:#89999d; font-size:10px; line-height:1.4; }
+.node-list { max-height:90px; overflow:auto; color:#bdc9c5; font-size:11px; line-height:1.7; overflow-wrap:anywhere; }

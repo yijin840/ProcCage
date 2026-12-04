@@ -107,3 +107,22 @@ export namespace main {
 	}
 
 }
+
+export namespace mihomo {
+
+	export class Node {
+	    name: string;
+	    type: string;
+
+	    static createFrom(source: any = {}) {
+	        return new Node(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.name = source["name"];
+	        this.type = source["type"];
+	    }
+	}
+
+}
