@@ -17,7 +17,9 @@ import (
 	"ProcCage/internal/discovery"
 	"ProcCage/internal/engine"
 	"ProcCage/internal/fallback"
+	"ProcCage/internal/launcher"
 	"ProcCage/internal/mihomo"
+	"ProcCage/internal/relay"
 	"ProcCage/internal/tray"
 	"ProcCage/internal/winexec"
 
@@ -65,7 +67,8 @@ type App struct {
 	binDir       string
 	store        *config.Store
 	cfg          *config.AppConfig
-	engine       *engine.Manager
+	relay        *relay.Relay
+	launcher     *launcher.Launcher
 	firewall     *fallback.Firewall
 	tray         *tray.Tray
 	state        ViewState
@@ -74,6 +77,9 @@ type App struct {
 	stopCh       chan struct{}
 	winVisible   atomic.Bool
 	closing      atomic.Bool
+	// managed tracks the processes ProcCage launched, so shutdown can stop them
+	// and the UI can show what is currently under management.
+	managed map[string]*launcher.Process
 }
 
 func NewApp() *App {
@@ -84,12 +90,6 @@ func NewApp() *App {
 	base := filepath.Dir(exe)
 	cfgDir := filepath.Join(base, "data")
 	binDir := filepath.Join(base, "bin")
-	if _, err := os.Stat(filepath.Join(binDir, "ProxyBridge_CLI.exe")); err != nil {
-		installed := filepath.Join(os.Getenv("ProgramFiles"), "ProxyBridge")
-		if _, err := os.Stat(filepath.Join(installed, "ProxyBridge_CLI.exe")); err == nil {
-			binDir = installed
-		}
-	}
 	_ = os.MkdirAll(cfgDir, 0755)
 	_ = os.MkdirAll(binDir, 0755)
 
@@ -97,10 +97,13 @@ func NewApp() *App {
 		cfgDir:   cfgDir,
 		binDir:   binDir,
 		store:    config.NewStore(cfgDir),
-		engine:   engine.NewManager(binDir, cfgDir),
 		firewall: fallback.New(),
 		state:    ViewState{Apps: []config.App{}},
 		stopCh:   make(chan struct{}),
+		managed:  map[string]*launcher.Process{},
+	}
+	if l, err := launcher.New(filepath.Join(binDir, "hook64.dll")); err == nil {
+		a.launcher = l
 	}
 	return a
 }
@@ -148,26 +151,83 @@ func (a *App) startup(ctx context.Context) {
 	a.tray = tray.New(a.toggleWindow, a.toggleWindow)
 	go func() { _ = a.tray.Run() }()
 
-	// 控制面轮询 + 引擎监控
+	// 控制面轮询 + 出口信息
 	go a.pollLoop()
 	go a.watchClash()
 	go a.egressInfoLoop()
-	go a.watchEngine()
 
-	// 启动时先检测上游，再决定规则。
-	// 注意：不能无条件先套用 offline 阻断。启动瞬间的上游探测可能因 Clash 尚未
-	// 就绪而失败，那会在随后数秒内阻断受管应用的正常流量；应先探测再决定模式。
+	// Start the relay before announcing readiness: the hook refuses to redirect
+	// anything until the shared block says the relay is up, so this ordering is
+	// what keeps the first launched process from leaking.
 	go func() {
-		mode := "offline"
-		a.mu.Lock()
-		port := a.cfg.ClashPort
-		a.mu.Unlock()
-		if ok, _ := control.ClashAlive(port); ok {
-			mode = "online"
+		if err := a.startRelay(); err != nil {
+			a.setError(err.Error())
+			a.mu.Lock()
+			a.state.Mode = "offline"
+			a.state.Badge = "中继未就绪"
+			a.mu.Unlock()
 		}
-		_ = a.ApplyState(mode)
+		if err := a.ensureGuard(); err != nil {
+			a.setError(err.Error())
+		}
 		a.refresh()
 	}()
+}
+
+// startRelay brings up the local relay pointed at the configured Clash port.
+func (a *App) startRelay() error {
+	a.applyMu.Lock()
+	defer a.applyMu.Unlock()
+	if a.relay != nil {
+		return nil
+	}
+	a.mu.Lock()
+	port := a.cfg.ClashPort
+	opts := relay.Options{
+		Upstream:  fmt.Sprintf("127.0.0.1:%d", port),
+		BlockUDP:  a.cfg.BlockUDP,
+		BlockIPv6: a.cfg.BlockIPv6,
+		FakeDNS:   true,
+	}
+	a.mu.Unlock()
+
+	r, err := relay.Start(opts)
+	if err != nil {
+		return fmt.Errorf("启动本地中继失败: %w", err)
+	}
+	a.mu.Lock()
+	a.relay = r
+	a.state.EngineAlive = true
+	a.state.ClashText = fmt.Sprintf("中继 :%d → Clash :%d", r.Port(), port)
+	a.mu.Unlock()
+	return nil
+}
+
+// stopRelay tears the relay down. After this the hook has nothing to talk to,
+// so managed applications fail closed.
+func (a *App) stopRelay() {
+	a.applyMu.Lock()
+	defer a.applyMu.Unlock()
+	if a.relay != nil {
+		_ = a.relay.Stop()
+		a.relay = nil
+	}
+	a.mu.Lock()
+	a.state.EngineAlive = false
+	a.mu.Unlock()
+}
+
+// ensureGuard installs the permanent outbound block for every managed executable.
+// This is the layer that holds even if a process is started without the hook.
+func (a *App) ensureGuard() error {
+	if !a.cfg.KillSwitch {
+		return a.firewall.RemoveAll()
+	}
+	a.mu.Lock()
+	cfgCopy := *a.cfg
+	cfgCopy.Apps = append([]config.App(nil), a.cfg.Apps...)
+	a.mu.Unlock()
+	return a.firewall.EnsureBlocked(managedPaths(&cfgCopy))
 }
 
 func (a *App) toggleWindow() {
@@ -288,46 +348,38 @@ func (a *App) watchClash() {
 	}
 }
 
-// watchEngine 监控引擎异常退出，触发防火墙兜底
-func (a *App) watchEngine() {
-	ch, _ := a.engine.Exited()
+// watchRelay keeps the local relay alive. There is no external engine process
+// to crash any more: if the relay dies, managed applications fail closed
+// because their hook has nothing to connect to, and the guard rules stay in
+// force. The watchdog only restarts the relay so the application recovers.
+func (a *App) watchRelay() {
+	ticker := time.NewTicker(3 * time.Second)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-a.stopCh:
 			return
-		case <-ch:
+		case <-ticker.C:
 			if a.closing.Load() {
 				return
 			}
 			a.mu.Lock()
-			cfg := *a.cfg
-			cfg.Apps = append([]config.App(nil), a.cfg.Apps...)
+			missing := a.relay == nil
 			a.mu.Unlock()
-
-			// Block first, before waiting on applyMu: an in-flight ApplyState can
-			// hold the lock for the whole engine restart (stop 3s + 300ms gap +
-			// start + 800ms settle), and that delay is the leak window. The block
-			// call is idempotent, so racing with ApplyState is safe.
-			if cfg.KillSwitch {
-				for _, path := range managedPaths(&cfg) {
-					if err := a.firewall.Block(path); err != nil {
-						a.setError(err.Error())
-					}
+			if missing {
+				if err := a.startRelay(); err != nil {
+					a.setError(err.Error())
 				}
 			}
-
-			a.applyMu.Lock()
-			a.mu.Lock()
-			a.state.EngineAlive = false
-			a.state.Badge = "引擎异常"
-			if a.state.LastError == "" {
-				a.state.LastError = "转发引擎异常退出，防直连状态未验证"
-			}
-			a.mu.Unlock()
-			a.applyMu.Unlock()
-			a.notifyFrontend()
 		}
 	}
+}
+
+// relayUnavailable reports whether protection is currently degraded.
+func (a *App) relayUnavailable() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.relay == nil
 }
 
 // refresh 检测 Clash / 系统代理 / TUN / 出口 IP，决定状态机
@@ -370,9 +422,9 @@ func (a *App) refresh() {
 	st.ClashOK = alive
 	st.SystemProxy = systemProxy
 	st.TUN = tun
-	st.EngineAlive = a.engine.Running()
+	st.EngineAlive = a.relay != nil
 	if !st.EngineAlive {
-		badge = "引擎未运行"
+		badge = "中继未就绪"
 	}
 	st.IPLocked = cfg.LockedIP != ""
 	st.Region = cfg.LockedRegion
@@ -402,7 +454,7 @@ func (a *App) refresh() {
 	st.SilentStart = cfg.SilentStart
 	a.mu.Unlock()
 
-	if newMode != prevMode || !a.engine.Running() {
+	if newMode != prevMode || a.relayUnavailable() {
 		_ = a.ApplyState(newMode)
 	}
 	a.notifyFrontend()
@@ -418,73 +470,25 @@ func (a *App) notifyFrontend() {
 	runtime.EventsEmit(a.ctx, "state", st)
 }
 
-// ApplyState 按状态机重写 profile 并重启引擎；恢复时先删应急防火墙规则
+// ApplyState reconciles the two protection layers for the given mode.
+//
+// With the inline hook the layers no longer conflict: the hook rewrites the
+// destination to loopback before the packet reaches WFP, so a permanent
+// outbound block can stay in force during normal operation and still let the
+// relay traffic through. There is therefore nothing to toggle per mode; this
+// function only ensures the relay is running and the guard rules match the
+// current application set.
 func (a *App) ApplyState(mode string) error {
-	a.applyMu.Lock()
-	defer a.applyMu.Unlock()
 	if a.closing.Load() {
 		return fmt.Errorf("程序正在退出")
 	}
-	a.mu.Lock()
-	cfgCopy := *a.cfg
-	cfgCopy.Apps = append([]config.App(nil), a.cfg.Apps...)
-	cfg := &cfgCopy
-	a.mu.Unlock()
-	// Windows Firewall blocks are only valid while the engine cannot forward:
-	// an outbound block sits at the WFP ALE_AUTH_CONNECT layer, which is evaluated
-	// before ProxyBridge's WinDivert packet layer, so a block that stays in force
-	// during normal operation also stops legitimate proxied traffic (observed in
-	// docs/TEST_RESULTS.md). Online mode therefore never writes a block; it only
-	// removes blocks left by a previous offline/drift state.
-	blocked := blockedMode(mode, cfg.KillSwitch)
-	if blocked {
-		for _, path := range managedPaths(cfg) {
-			if err := a.firewall.Block(path); err != nil {
-				a.setError(err.Error())
-				return err
-			}
-		}
-	}
-
-	engineMode := engine.ModeOnline
-	if blocked {
-		engineMode = engine.ModeBlocked
-	}
-	if _, err := a.engine.RenderAndApply(cfg, engineMode); err != nil {
-		a.setError(err.Error())
-
-		return err
-	}
-
-	// A live process is necessary but does not prove successful packet interception.
-	time.Sleep(800 * time.Millisecond)
-	if !a.engine.Running() {
-		err := fmt.Errorf("转发引擎启动后退出，保留防火墙阻断")
+	if err := a.startRelay(); err != nil {
 		a.setError(err.Error())
 		return err
 	}
-	if blocked {
-		if err := a.firewall.Retain(managedPaths(cfg)); err != nil {
-			a.setError(err.Error())
-			return err
-		}
-	} else {
-		// Never remove the emergency block based on a stale successful probe.
-		a.mu.Lock()
-		currentPort, currentKill := a.cfg.ClashPort, a.cfg.KillSwitch
-		a.mu.Unlock()
-		if currentKill {
-			ok, _ := control.ClashAlive(currentPort)
-			if !ok || currentPort != cfg.ClashPort {
-				err := fmt.Errorf("上游不可用，保留阻断")
-				a.setError(err.Error())
-				return err
-			}
-		}
-		if err := a.firewall.UnblockAll(); err != nil {
-			a.setError(err.Error())
-			return err
-		}
+	if err := a.ensureGuard(); err != nil {
+		a.setError(err.Error())
+		return err
 	}
 	a.mu.Lock()
 	a.state.LastError = ""
@@ -513,14 +517,6 @@ func decideMode(alive, killSwitch bool, lockedIP, egressIP string, driftLatched 
 		return "drift", "IP 漂移", true
 	}
 	return "online", "规则未验证", false
-}
-
-// blockedMode reports whether the firewall emergency block should be in force.
-// Online never blocks: an outbound block is evaluated at the WFP
-// ALE_AUTH_CONNECT layer, ahead of ProxyBridge's WinDivert packet layer, so a
-// block kept during normal operation also stops legitimate proxied traffic.
-func blockedMode(mode string, killSwitch bool) bool {
-	return (mode == "offline" && killSwitch) || mode == "drift"
 }
 
 // managedPaths maps the scanned process names back to actual files for firewall rules.
@@ -763,23 +759,116 @@ func setAutoStart(enabled bool) error {
 	return nil
 }
 
+// LaunchApp starts a configured application with the hook already loaded.
+//
+// Starting through ProcCage is the supported way in: a process that was already
+// running before ProcCage started has no hook installed and is protected only
+// by the firewall guard, which blocks it outright rather than proxying it.
+func (a *App) LaunchApp(name string) (ViewState, error) {
+	if a.launcher == nil {
+		return a.GetState(), fmt.Errorf("未找到 bin/hook64.dll，无法启动受管应用")
+	}
+	a.mu.Lock()
+	var target *config.App
+	for i := range a.cfg.Apps {
+		if a.cfg.Apps[i].Name == name && a.cfg.Apps[i].Enabled {
+			cp := a.cfg.Apps[i]
+			target = &cp
+			break
+		}
+	}
+	a.mu.Unlock()
+	if target == nil {
+		return a.GetState(), fmt.Errorf("应用不存在或未启用: %s", name)
+	}
+	if _, err := os.Stat(target.ExePath); err != nil {
+		return a.GetState(), fmt.Errorf("应用路径不可用: %w", err)
+	}
+
+	// The relay must be up first: the hook refuses to redirect until the shared
+	// block reports readiness, and a launch without it would fail closed anyway.
+	if err := a.startRelay(); err != nil {
+		return a.GetState(), err
+	}
+
+	proc, err := a.launcher.Start(target.ExePath, nil)
+	if err != nil {
+		a.setError(err.Error())
+		return a.GetState(), err
+	}
+
+	a.mu.Lock()
+	if old := a.managed[name]; old != nil {
+		old.Close()
+	}
+	a.managed[name] = proc
+	a.mu.Unlock()
+
+	go func() {
+		proc.Wait()
+		a.mu.Lock()
+		if a.managed[name] == proc {
+			delete(a.managed, name)
+		}
+		a.mu.Unlock()
+		a.notifyFrontend()
+	}()
+
+	return a.GetState(), nil
+}
+
+// StopApp terminates a managed application that ProcCage launched.
+func (a *App) StopApp(name string) ViewState {
+	a.mu.Lock()
+	proc := a.managed[name]
+	delete(a.managed, name)
+	a.mu.Unlock()
+	if proc != nil {
+		proc.Kill()
+	}
+	return a.GetState()
+}
+
+// RunningApps lists the applications ProcCage is currently hosting.
+func (a *App) RunningApps() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := make([]string, 0, len(a.managed))
+	for name := range a.managed {
+		out = append(out, name)
+	}
+	return out
+}
+
 // OpenConfigDir 打开配置目录
 func (a *App) OpenConfigDir() {
 	_ = exec.Command("explorer.exe", a.cfgDir).Start()
 }
 
-// Quit 退出程序（先停引擎，再删应急规则）
+// Quit stops the relay and removes guard rules. Managed applications keep
+// running but lose their proxy path immediately, which is the intended
+// fail-closed behaviour: they must not silently fall back to a direct
+// connection after ProcCage is gone.
 func (a *App) Quit() {
 	if !a.closing.CompareAndSwap(false, true) {
 		return
 	}
 	close(a.stopCh)
-	// Serialize shutdown with rule updates so an in-flight refresh cannot
-	// restart the engine after it has been stopped.
 	a.applyMu.Lock()
-	_ = a.engine.Stop()
-	_ = a.firewall.UnblockAll()
+	if a.relay != nil {
+		_ = a.relay.Stop()
+		a.relay = nil
+	}
+	_ = a.firewall.RemoveAll()
 	a.applyMu.Unlock()
+
+	a.mu.Lock()
+	for name, proc := range a.managed {
+		proc.Close()
+		delete(a.managed, name)
+	}
+	a.mu.Unlock()
+
 	if a.tray != nil {
 		a.tray.Stop()
 	}

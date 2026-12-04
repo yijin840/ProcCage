@@ -1,14 +1,21 @@
 package fallback
 
 import (
-	"ProcCage/internal/winexec"
 	"crypto/sha256"
 	"fmt"
 	"strings"
 	"sync"
+
+	"ProcCage/internal/winexec"
 )
 
-const rulePrefix = "ProcCage-Emergency-"
+const (
+	// guardPrefix marks permanent block rules owned by ProcCage.
+	guardPrefix = "ProcCage-Guard-"
+	// legacyPrefix is the old conditional-emergency prefix. It is cleaned up so
+	// an upgrade does not leave stale blocks behind.
+	legacyPrefix = "ProcCage-Emergency-"
+)
 
 // runner abstracts command execution so firewall logic can be unit tested
 // without touching the real Windows Firewall or requiring administrator rights.
@@ -33,7 +40,6 @@ func New() *Firewall { return &Firewall{run: winexecRunner} }
 // newWithRunner is used by tests to capture commands instead of executing them.
 func newWithRunner(r runner) *Firewall { return &Firewall{run: r} }
 
-// recorded returns a copy of the command lines issued so far.
 func (f *Firewall) recorded() [][]string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -56,51 +62,86 @@ func winexecRunner(name string, args ...string) ([]byte, error) {
 	return winexec.Command(name, args...).CombinedOutput()
 }
 
-func ruleName(path string) string {
+func guardName(path string) string {
 	h := sha256.Sum256([]byte(strings.ToLower(path)))
-	return fmt.Sprintf("%s%x", rulePrefix, h[:12])
+	return fmt.Sprintf("%s%x", guardPrefix, h[:12])
 }
-func (f *Firewall) Block(path string) error {
-	if path == "" {
-		return fmt.Errorf("应用程序路径为空")
-	}
+
+// EnsureBlocked installs a permanent outbound block for every path and removes
+// rules for paths that are no longer managed. It is idempotent.
+//
+// Loopback is not excluded by a separate allow rule, and deliberately so:
+// Windows Firewall evaluates an explicit Block before any Allow, so an allow
+// rule for 127.0.0.0/8 would have no effect. What actually keeps the relay
+// reachable is that an application-scoped outbound Block does not apply to
+// loopback traffic at all. That behaviour is covered by the coexistence test in
+// tools/poc/winhook/verify-firewall.ps1 (case 1: a proxied request succeeds
+// while the block is in force) and must be re-verified on a new Windows build
+// before trusting it.
+func (f *Firewall) EnsureBlocked(paths []string) error {
 	f.opMu.Lock()
 	defer f.opMu.Unlock()
-	name := ruleName(path)
-	// Deletion is safe only when the engine already protects this executable; do not delete existing blocks.
-	if _, err := f.exec("netsh", "advfirewall", "firewall", "show", "rule", "name="+name); err == nil {
-		return nil
+
+	wanted := make(map[string]bool, len(paths))
+	for _, path := range paths {
+		if path == "" {
+			continue
+		}
+		name := guardName(path)
+		wanted[name] = true
+		if _, err := f.exec("netsh", "advfirewall", "firewall", "show", "rule", "name="+name); err == nil {
+			continue // already present
+		}
+		out, err := f.exec("netsh", "advfirewall", "firewall", "add", "rule",
+			"name="+name, "dir=out", "action=block", "program="+path,
+			"enable=yes", "profile=any")
+		if err != nil {
+			return fmt.Errorf("防火墙阻断 %s 失败: %w: %s", path, err, strings.TrimSpace(string(out)))
+		}
 	}
-	out, err := f.exec("netsh", "advfirewall", "firewall", "add", "rule", "name="+name, "dir=out", "action=block", "program="+path, "enable=yes", "profile=any")
-	if err != nil {
-		return fmt.Errorf("防火墙阻断 %s 失败: %w: %s", path, err, strings.TrimSpace(string(out)))
+
+	return f.pruneLocked(wanted)
+}
+
+// RemoveAll deletes every rule ProcCage owns, current and legacy.
+func (f *Firewall) RemoveAll() error {
+	f.opMu.Lock()
+	defer f.opMu.Unlock()
+	return f.pruneLocked(nil)
+}
+
+// pruneLocked keeps only the named rules and removes every other rule under the
+// ProcCage prefixes. A nil keep set removes all of them.
+func (f *Firewall) pruneLocked(keep map[string]bool) error {
+	keepList := make([]string, 0, len(keep))
+	for name := range keep {
+		keepList = append(keepList, "'"+name+"'")
+	}
+	keepExpr := "@()"
+	if len(keepList) > 0 {
+		keepExpr = "@(" + strings.Join(keepList, ",") + ")"
+	}
+	script := "$keep=" + keepExpr + ";" +
+		"Get-NetFirewallRule -DisplayName '" + guardPrefix + "*' -ErrorAction SilentlyContinue |" +
+		" Where-Object { $_.DisplayName -notin $keep } | Remove-NetFirewallRule -ErrorAction Stop;" +
+		"Get-NetFirewallRule -DisplayName '" + legacyPrefix + "*' -ErrorAction SilentlyContinue |" +
+		" Remove-NetFirewallRule -ErrorAction Stop"
+	out, err := f.exec("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script)
+	if err != nil && !strings.Contains(string(out), "No MSFT_NetFirewallRule") {
+		return fmt.Errorf("清理防火墙规则失败: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
 
-// Retain removes rules for applications that are no longer managed, including rules left by a previous run.
-func (f *Firewall) Retain(paths []string) error {
-	f.opMu.Lock()
-	defer f.opMu.Unlock()
-	names := make([]string, 0, len(paths))
-	for _, path := range paths {
-		names = append(names, "'"+ruleName(path)+"'")
-	}
-	script := "$keep=@(" + strings.Join(names, ",") + "); Get-NetFirewallRule -DisplayName 'ProcCage-Emergency-*' -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -notin $keep } | Remove-NetFirewallRule -ErrorAction Stop"
+// ProbeLoopback checks that a loopback TCP connection can be established, which
+// is what the hook relies on to reach the relay while a block is in force.
+func (f *Firewall) ProbeLoopback(addr string) error {
+	script := "$c=New-Object Net.Sockets.TcpClient;" +
+		"$c.Connect('" + addr + "');" +
+		"if($c.Connected){$c.Close();exit 0}else{exit 1}"
 	out, err := f.exec("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script)
 	if err != nil {
-		return fmt.Errorf("更新防火墙规则失败: %w: %s", err, strings.TrimSpace(string(out)))
-	}
-	return nil
-}
-func (f *Firewall) UnblockAll() error {
-	f.opMu.Lock()
-	defer f.opMu.Unlock()
-	// NetSecurity supports wildcard matching; netsh's delete rule name does not.
-	script := `Get-NetFirewallRule -DisplayName 'ProcCage-Emergency-*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction Stop`
-	out, err := f.exec("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script)
-	if err != nil && !strings.Contains(string(out), "No MSFT_NetFirewallRule") {
-		return fmt.Errorf("清理防火墙规则失败: %w: %s", err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("回环连通性检查失败: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }

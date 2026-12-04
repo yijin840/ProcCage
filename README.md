@@ -1,26 +1,25 @@
 # ProcCage
 
-ProcCage 是一个面向 Windows 的轻量级中文托盘工具，让选定的应用通过本机 Clash/Mihomo SOCKS5 端口连接，其他应用保持原有网络路径。它使用 Go 和 Wails 构建桌面界面，并调用 ProxyBridge 引擎处理进程级转发。
+ProcCage 是一个面向 Windows 的轻量级中文托盘工具，让选定的应用通过本机 Clash/Mihomo SOCKS5 端口连接，其他应用保持原有网络路径。它使用 Go 和 Wails 构建桌面界面，通过注入自研 Hook DLL 在进程内改写连接目标，配合常驻防火墙阻断实现故障关闭。
 
-> **当前状态：进程级分流工具，不是安全隔离产品。**
-> 引擎崩溃、程序退出、Clash 断线等故障场景下，受管应用仍可能回退到本地直连；这不是理论风险，而是已实测复现的结果（见 [网络验证记录](docs/TEST_RESULTS.md)）。请勿依赖本项目保护敏感流量，也不要将引擎运行、界面绿灯或单次 IP 查询视作安全保证。
+> **当前状态：开发中。**
+> 经 ProcCage 托管的进程在上游断开时会被拒绝而非回退直连，这一点已用受控实验验证；但 GUI 交互、Chromium 沙箱、32 位程序等场景尚未完成验收。**不要依赖本项目保护敏感流量**，也不要把界面状态或单次 IP 查询视作安全保证。
 
 ## 这个工具解决什么问题
 
-**它做的**：让指定应用走指定代理端口，其他应用不动。用于日常分流，例如让 Codex、Antigravity 走节点出口，同时浏览器、通讯软件保持本地网络。
+**它做的**：让经 ProcCage 启动的应用走指定代理端口，其他应用不动。用于日常分流，例如让 Codex、Antigravity 走节点出口，同时浏览器、通讯软件保持本地网络。
 
-**它不做的**：在故障时保证不泄漏。原因是在当前架构约束下做不到——详见下文「为什么不能保证故障关闭」。
+**它保证的**：托管进程的连接会先被 Hook 改写到本机中继，中继再连上游。上游不可用时连接直接失败，不会回退直连；进程只能通过中继访问外网，其直连路径被常驻防火墙阻断。
 
-## 为什么不能保证故障关闭
+**它不保证的**：未经 ProcCage 启动的进程、32 位程序、Chromium 沙箱子进程、以及不经过 Winsock 的流量。详见「安全与已知限制」。
 
-Windows 防火墙出站规则位于 WFP `ALE_AUTH_CONNECT` 层（连接授权），而 ProxyBridge 的 WinDivert 工作在包层，**授权层先于包层生效**。这带来一个无法回避的取舍：
+## 为什么这样可以做到故障关闭
 
-- 想要引擎崩溃时不泄漏 → 防火墙阻断必须常驻
-- 但阻断常驻 → 正常代理转发一起被拦死（已实测，见测试记录）
+早期版本依赖 ProxyBridge 的 WinDivert 包层改写，而 Windows 防火墙出站规则位于 WFP `ALE_AUTH_CONNECT` 层（连接授权），**授权层先于包层生效**，导致"常驻阻断"与"正常转发"互斥——引擎一崩就漏。
 
-要同时满足两者，需要 WFP `ALE_AUTH_CONNECT_REDIRECT` 重定向，而它必须编写内核 callout 驱动，与本项目「不自研 WFP 驱动」的约束冲突。
+改用进程内 Hook 后这个矛盾消失：Hook 在应用调用 `ConnectEx` 时就把目标地址改写为 `127.0.0.1`，数据包到达 WFP 时目标已经是回环地址，常驻阻断不再干扰正常转发；而阻断依然挡住该进程的其余出站。两层互补，故障时由阻断兜底。
 
-因此 ProcCage 的实际行为是：**正常态不持有任何防火墙阻断**（保证转发可用）；**故障时事后补阻断**（缩短但未消除泄漏窗口，实测为百毫秒级）。
+**代价**：Hook 必须在进程启动时注入，所以受管应用需要从 ProcCage 启动，不能先开程序再拨开关。
 
 ## 能力一览
 
@@ -36,39 +35,48 @@ ProcCage 不提供代理节点，也不是 VPN、虚拟机或完整的应用沙�
 ## 工作方式
 
 ```text
-受管应用 → ProxyBridge / WinDivert → Clash SOCKS5 → 代理节点
-其他应用 → 不匹配 ProcCage 规则 → 系统原有网络路径
-                   ↑
-          ProcCage 托盘与状态监控
+ProcCage 托管启动
+  └─ CreateProcess(SUSPENDED) → 注入 hook64.dll → 校验 → Resume
+        ↓
+受管应用 → Hook 改写目标为 127.0.0.1:<中继端口> → 自研中继 → Clash SOCKS5 → 节点
+        ↓
+Windows 防火墙常驻阻断该应用的其他出站（loopback 不受影响）
 ```
 
-正常规则尝试让受管程序的 TCP 连接走代理，并根据设置阻断 UDP 和 IPv6。代理不可用或出口漂移时，ProcCage 尝试切换到阻断规则；引擎切换或异常退出时，也会尝试通过 Windows 防火墙阻断已知应用路径。**这不是已验证的无泄漏保证**：引擎与防火墙接管之间存在时间窗口，辅助进程覆盖及 DNS 等流量仍需验证。
+两个组件：
+
+- **hook64.dll**：注入受管进程，在用户态把 `ConnectEx` / `connect` 的目标改写成回环，DNS 返回 Fake-IP，UDP 与 IPv6 按开关丢弃。子进程通过 `CreateProcessW` 自动继承注入。
+- **本地中继**：运行在 ProcCage 进程内，按源端口还原原始目标，用 SOCKS5 连上游，域名以 `ATYP=0x03` 透传由远端解析。
+
+**为什么这样能故障关闭**：Hook 在数据包进入内核前就把目标改成了回环，所以防火墙常驻阻断看到的只是 `127.0.0.1`，不会误拦正常转发；而上游断开时中继直接关闭连接，应用拿到错误而不是回退直连。这一点已用受控实验验证（见 [Stage B 记录](docs/STAGE_B.md)），但**仅覆盖经 ProcCage 启动的进程**。
 
 ## 运行环境
 
 - Windows 10/11，x64；需要 WebView2 运行时。
 - 本机已安装并启动 Clash/Mihomo，且配置了可用的 SOCKS5 或混合端口。
 - 为符合本项目的预期使用方式，关闭 Clash 的系统代理和 TUN。
-- ProxyBridge 4.3.0 Windows 版及其 WinDivert 依赖；加载驱动需要管理员权限。
+- **管理员权限**：注入需要创建远程线程，常驻阻断需要写防火墙规则。
+- 管理 32 位程序暂不支持：检测到 32 位子进程会直接终止。
 
 首次创建配置时会尝试发现正在运行的 Codex 桌面进程、常见位置的 Antigravity 和常见 SOCKS5 端口。自动发现仅覆盖已识别的进程和路径；已存在配置不会被自动覆盖，也不能保证发现所有子进程。
 
-## 准备转发引擎
+## 准备 Hook DLL
 
-本仓库不包含 ProxyBridge 或 WinDivert 的二进制文件。可从 [ProxyBridge 官方 Windows 4.3.0 发布页](https://github.com/InterceptSuite/ProxyBridge/releases/tag/v4.3.0_Windows) 获取官方安装包，并参考其说明安装到默认位置 `C:\Program Files\ProxyBridge`。
+`hook64.dll` 由仓库内的 `native/` 源码编译，随发布包分发。从源码构建：
 
-也可以从官方安装包中取得下列文件，放到 **`ProcCage.exe` 所在目录的 `bin` 子目录**，四个文件须来自兼容版本：
+```powershell
+.\native\build-hook.ps1          # 需要 64 位 MinGW-w64 gcc
+```
+
+产物必须位于 `ProcCage.exe` 同级的 `bin` 目录：
 
 ```text
 ProcCage.exe
 bin/
-├── ProxyBridge_CLI.exe
-├── ProxyBridgeCore.dll
-├── WinDivert.dll
-└── WinDivert64.sys
+└── hook64.dll
 ```
 
-然后以管理员身份启动 `ProcCage.exe`。Windows 可能显示系统权限确认；应用本身执行后台命令时不应弹出控制台窗口。
+缺少该 DLL 时，托管启动会被拒绝（fail-closed），不会让应用在无保护状态下运行。
 
 ## 使用
 
@@ -82,15 +90,15 @@ bin/
 
 ## 安全与已知限制
 
-- **不是安全隔离产品。** 引擎退出、切换规则和后台服务故障均存在竞态；对正在运行的真实应用尚未证明故障前后没有直连。
-- **故障时的泄漏窗口为百毫秒级，未消除。** 兜底逻辑在检测到引擎退出后才写防火墙规则，写规则本身需要调用系统命令。已优化为不等状态锁，但窗口仍在。
-- **正常态不持有防火墙阻断。** 这是为了让转发可用；若需要常驻阻断，只能接受正常代理也被拦（见上文取舍说明）。
-- **子进程覆盖不完整。** 扫描按目录和程序名进行，不自动保证覆盖安装目录外或未来启动的所有子进程；同名程序也可能受到影响。通用的 `node.exe`、`python.exe` 等默认排除。
-- **旧连接不等于新连接。** 启动保护前已经建立的连接可能不按新规则处理，建议在验证保护后重新启动目标应用。
-- **DNS、UDP、IPv6 未完成实测。** 阻断选项和出口 IP 卡片不是 DNS/WebRTC 泄漏测试；系统 DNS 服务和特殊协议可能不归属于目标进程。
-- **IP 漂移检测有间隔。** 从出口变化到检测并应用规则之间可能有请求发出，不能承诺即时阻断。
-- **网络环境可能影响判断。** 系统代理、TUN、VPN、防火墙、其他流量过滤器及杀毒软件可能改变行为或阻止引擎运行。
-- **Windows 防火墙状态会被修改。** ProcCage 以 `ProcCage-Emergency-` 前缀管理应急规则；ProxyBridge 自身也可能创建入站规则。异常退出后应检查残留规则。
+- **保护范围限于经 ProcCage 启动的进程。** 你自己先打开的程序没有被注入，只受防火墙阻断影响：它们会被挡在代理之外，而不是被代理。
+- **必须从 ProcCage 启动。** 启动前已经运行的进程没有 Hook，旧连接也不在新规则内。
+- **32 位程序不支持。** 检测到 32 位子进程会终止它并报错，不会无保护放行。
+- **子进程覆盖依赖 `CreateProcessW`。** 通过 `ShellExecuteEx`、`CreateProcessAsUserW` 或服务等方式拉起的进程可能漏掉。
+- **Chromium 沙箱未验证。** Electron/Chromium 的 Network Service 子进程可能拒绝加载未签名 DLL，尚未实测。
+- **DNS 合成是本地应答。** A 查询返回 `198.18.0.0/15` 的 Fake-IP，AAAA 与其他类型返回 NODATA。若应用自行实现 DNS 直发 UDP，仍由 `sendto` 阻断兜底。
+- **回环豁免依赖系统行为。** 常驻阻断不拦 loopback 是实测结论（[Stage B 记录](docs/STAGE_B.md)），更换 Windows 大版本后需重新验证。
+- **Windows 防火墙状态会被修改。** ProcCage 以 `ProcCage-Guard-` 前缀管理规则；异常退出后应检查残留规则。
+- **未签名 DLL 可能被杀软拦截。** 自行编译的 hook 容易被启发式判定，需要时加入排除项。
 
 安全问题请参阅 [SECURITY.md](SECURITY.md)。
 
@@ -140,7 +148,10 @@ Remove-Item Env:PROCCAGE_TEST_SOCKS_PORT
 ├── internal/config/       配置持久化
 ├── internal/control/      端口、系统状态和出口查询
 ├── internal/discovery/    常见目标应用发现
-├── internal/engine/       ProxyBridge 配置与进程管理
+├── internal/relay/        本地中继与 DNS 合成
+├── internal/launcher/     挂起注入启动器
+├── internal/engine/       目录扫描
+├── native/                Hook DLL 源码与 MinHook
 ├── internal/fallback/     防火墙应急规则
 ├── internal/tray/         Windows 托盘
 ├── internal/winexec/      后台系统命令
@@ -155,4 +166,4 @@ Remove-Item Env:PROCCAGE_TEST_SOCKS_PORT
 
 ## 许可证
 
-本项目采用 [Apache License 2.0](LICENSE)。ProxyBridge、WinDivert、Wails 和其他第三方组件有各自的许可证与分发要求；使用或分发它们时请分别查阅其上游说明。
+本项目采用 [Apache License 2.0](LICENSE)。MinHook、Wails 和其他第三方组件有各自的许可证与分发要求；使用或分发它们时请分别查阅其上游说明。

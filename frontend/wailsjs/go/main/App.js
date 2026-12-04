@@ -18,6 +18,10 @@ export function GetState() {
   return window['go']['main']['App']['GetState']();
 }
 
+export function LaunchApp(arg1) {
+  return window['go']['main']['App']['LaunchApp'](arg1);
+}
+
 export function ListClashNodes() {
   return window['go']['main']['App']['ListClashNodes']();
 }
@@ -50,12 +54,20 @@ export function RemoveApp(arg1) {
   return window['go']['main']['App']['RemoveApp'](arg1);
 }
 
+export function RunningApps() {
+  return window['go']['main']['App']['RunningApps']();
+}
+
 export function ScanPreview(arg1, arg2) {
   return window['go']['main']['App']['ScanPreview'](arg1, arg2);
 }
 
 export function SetConfig(arg1) {
   return window['go']['main']['App']['SetConfig'](arg1);
+}
+
+export function StopApp(arg1) {
+  return window['go']['main']['App']['StopApp'](arg1);
 }
 
 export function ToggleApp(arg1, arg2) {
