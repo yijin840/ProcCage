@@ -524,9 +524,9 @@ func (a *App) SetConfig(patch map[string]interface{}) ViewState {
 // RelockIP 重锁当前出口 IP
 func (a *App) RelockIP() ViewState {
 	a.mu.Lock()
-	cfg := a.cfg
+	port := a.cfg.ClashPort
 	a.mu.Unlock()
-	egress, err := control.ProbeEgress(cfg.ClashPort)
+	egress, err := control.ProbeEgress(port)
 	if err != nil {
 		a.setError("重锁失败: " + err.Error())
 		return a.GetState()

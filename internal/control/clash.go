@@ -29,7 +29,7 @@ func ClashAlive(port int) (bool, error) {
 	if n < 2 || buf[0] != 0x05 {
 		return false, fmt.Errorf("not a socks5 server: % x", buf[:n])
 	}
-	// METHOD 0x00 = no auth, 0x02 = username/password also acceptable
+	// Only unauthenticated SOCKS5 is supported by the configured proxy.
 	if buf[1] != 0x00 {
 		return false, fmt.Errorf("socks5 auth method unsupported: 0x%02x", buf[1])
 	}
