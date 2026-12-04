@@ -15,10 +15,18 @@ const rulePrefix = "ProcCage-Emergency-"
 type runner func(name string, args ...string) ([]byte, error)
 
 type Firewall struct {
-	mu    sync.Mutex
-	run   runner
+	// opMu serializes whole check-then-act sequences. Holding it across command
+	// execution is required: "show rule, then add rule" must not interleave with
+	// another goroutine doing the same, or both can observe "missing" and add.
+	opMu sync.Mutex
+	mu   sync.Mutex
+	run  runner
+	// calls is only populated by tests via newWithRunner; it is bounded so a
+	// long-running production instance cannot grow it without limit.
 	calls [][]string
 }
+
+const maxRecordedCalls = 256
 
 func New() *Firewall { return &Firewall{run: winexecRunner} }
 
@@ -36,7 +44,9 @@ func (f *Firewall) recorded() [][]string {
 
 func (f *Firewall) exec(name string, args ...string) ([]byte, error) {
 	f.mu.Lock()
-	f.calls = append(f.calls, append([]string{name}, args...))
+	if len(f.calls) < maxRecordedCalls {
+		f.calls = append(f.calls, append([]string{name}, args...))
+	}
 	r := f.run
 	f.mu.Unlock()
 	return r(name, args...)
@@ -54,6 +64,8 @@ func (f *Firewall) Block(path string) error {
 	if path == "" {
 		return fmt.Errorf("应用程序路径为空")
 	}
+	f.opMu.Lock()
+	defer f.opMu.Unlock()
 	name := ruleName(path)
 	// Deletion is safe only when the engine already protects this executable; do not delete existing blocks.
 	if _, err := f.exec("netsh", "advfirewall", "firewall", "show", "rule", "name="+name); err == nil {
@@ -68,6 +80,8 @@ func (f *Firewall) Block(path string) error {
 
 // Retain removes rules for applications that are no longer managed, including rules left by a previous run.
 func (f *Firewall) Retain(paths []string) error {
+	f.opMu.Lock()
+	defer f.opMu.Unlock()
 	names := make([]string, 0, len(paths))
 	for _, path := range paths {
 		names = append(names, "'"+ruleName(path)+"'")
@@ -80,6 +94,8 @@ func (f *Firewall) Retain(paths []string) error {
 	return nil
 }
 func (f *Firewall) UnblockAll() error {
+	f.opMu.Lock()
+	defer f.opMu.Unlock()
 	// NetSecurity supports wildcard matching; netsh's delete rule name does not.
 	script := `Get-NetFirewallRule -DisplayName 'ProcCage-Emergency-*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction Stop`
 	out, err := f.exec("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script)
