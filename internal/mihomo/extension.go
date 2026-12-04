@@ -8,7 +8,16 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const managedName = "ProcCage"
+// GroupName is the dedicated proxy group ProcCage is allowed to touch. Every
+// selector call is scoped to this name; the user's own groups are never read
+// for switching and never written.
+const GroupName = "ProcCage-Node"
+
+// ManagedPort is the dedicated mixed/socks port the extension script opens.
+// It must differ from the port the user's existing applications use.
+const ManagedPort = 7898
+
+const managedName = GroupName
 const managedListener = "proccage-socks"
 
 // BuildIsolatedConfig builds an in-memory candidate only; it never changes the

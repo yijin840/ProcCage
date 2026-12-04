@@ -50,7 +50,7 @@ func TestDecideMode(t *testing.T) {
 		{"upstream down without kill switch", false, false, "", "", false, "offline", "Clash 未运行", false},
 		{"alive and unlocked", true, true, "", "", false, "online", "规则未验证", false},
 		{"locked but probe failed", true, true, "1.2.3.4", "", false, "offline", "出口检测失败", false},
-		{"locked and matching", true, true, "1.2.3.4", "1.2.3.4", false, "online", "规则未验证", false},
+		{"locked and matching", true, true, "1.2.3.4", "1.2.3.4", false, "online", "出口已锁定", false},
 		{"locked and drifted", true, true, "1.2.3.4", "5.6.7.8", false, "drift", "IP 漂移", true},
 		{"drift stays latched after relock probe", true, true, "1.2.3.4", "1.2.3.4", true, "drift", "IP 漂移", true},
 	}

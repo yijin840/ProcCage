@@ -34,3 +34,6 @@ bin/
 # OS
 Thumbs.db
 desktop.ini
+
+# Local UI screenshots used while tuning layout
+frontend/shot-*.png

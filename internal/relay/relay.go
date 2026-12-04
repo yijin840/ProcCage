@@ -34,6 +34,14 @@ type Stats struct {
 	NoMapping    int64
 }
 
+const (
+	// upstreamDialTimeout bounds the TCP connect to the SOCKS endpoint.
+	upstreamDialTimeout = 5 * time.Second
+	// socks5HandshakeTimeout bounds the whole SOCKS5 negotiation, so a dead
+	// upstream cannot pin a handler goroutine indefinitely.
+	socks5HandshakeTimeout = 10 * time.Second
+)
+
 // Relay is a running local relay: a TCP listener for rewritten connections and
 // an optional UDP listener that answers DNS.
 type Relay struct {
@@ -165,7 +173,13 @@ func (r *Relay) handle(client net.Conn) {
 		r.noMapping.Add(1)
 		return
 	}
-	defer r.shared.release(port)
+	// Released as soon as the destination is recovered, not deferred for the
+	// life of the connection. The table holds 512 rows and a single idle keep-
+	// alive connection would otherwise pin its row for minutes, so a browsing
+	// session with a few hundred sockets could exhaust it and start failing new
+	// connects closed. The seq pin guarantees this only clears the row this
+	// connection actually registered.
+	r.shared.release(port, entry.seq)
 
 	host := cString(entry.origHost[:])
 	addr := net.IPv4(byte(entry.origAddr), byte(entry.origAddr>>8),
@@ -179,7 +193,7 @@ func (r *Relay) handle(client net.Conn) {
 		}
 	}
 
-	up, err := net.DialTimeout("tcp", r.opts.Upstream, 5*time.Second)
+	up, err := net.DialTimeout("tcp", r.opts.Upstream, upstreamDialTimeout)
 	if err != nil {
 		// No direct fallback: the destination was already rewritten, so the
 		// client sees a closed connection rather than a leak.
@@ -215,6 +229,14 @@ func parsePort(s string) (uint16, error) {
 }
 
 func socks5Connect(c net.Conn, host string, ip net.IP, port uint16) error {
+	// The handshake is bounded: without a deadline a silently dead upstream
+	// leaves this goroutine blocked in ReadFull forever, and it also holds the
+	// client socket, so the managed application waits until it gives up. The
+	// deadline is cleared on success because the connection is then piped and
+	// must be allowed to idle for as long as the application keeps it open.
+	_ = c.SetDeadline(time.Now().Add(socks5HandshakeTimeout))
+	defer func() { _ = c.SetDeadline(time.Time{}) }()
+
 	if _, err := c.Write([]byte{0x05, 0x01, 0x00}); err != nil {
 		return err
 	}

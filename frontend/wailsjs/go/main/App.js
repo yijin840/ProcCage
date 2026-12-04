@@ -14,6 +14,10 @@ export function ConfigPath() {
   return window['go']['main']['App']['ConfigPath']();
 }
 
+export function GetNodeGroup() {
+  return window['go']['main']['App']['GetNodeGroup']();
+}
+
 export function GetState() {
   return window['go']['main']['App']['GetState']();
 }
@@ -60,6 +64,10 @@ export function RunningApps() {
 
 export function ScanPreview(arg1, arg2) {
   return window['go']['main']['App']['ScanPreview'](arg1, arg2);
+}
+
+export function SelectNode(arg1) {
+  return window['go']['main']['App']['SelectNode'](arg1);
 }
 
 export function SetConfig(arg1) {

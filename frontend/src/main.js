@@ -1,8 +1,8 @@
 import './style.css';
 import mark from './assets/mark.svg';
 import {
-  GetState, Refresh, RefreshEgress, ListClashNodes, ToggleApp, AddApp, ScanPreview, RemoveApp,
-  SetConfig, RelockIP, OpenConfigDir, Quit, ConfigPath
+  GetState, Refresh, RefreshEgress, GetNodeGroup, SelectNode, ToggleApp, AddApp, ScanPreview, RemoveApp,
+  SetConfig, RelockIP, OpenConfigDir, Quit, ConfigPath, LaunchApp, StopApp, RunningApps
 } from '../wailsjs/go/main/App';
 import { PickExe } from '../wailsjs/go/main/App';
 import { EventsOn, WindowHide } from '../wailsjs/runtime/runtime';
@@ -10,8 +10,12 @@ import { EventsOn, WindowHide } from '../wailsjs/runtime/runtime';
 const app = document.getElementById('app');
 let state = { mode: 'online', badge: '检测中', apps: [], clashPort: 7890 };
 let view = 'main';
-let nodeCatalog = null;
-let nodeError = '';
+let nodeBusy = '';
+// Names ProcCage is currently hosting. Kept separate from `state` because the
+// backend reports it through its own call, and it changes on the process's
+// schedule rather than the poll's.
+let running = [];
+let launchBusy = '';
 let addDraft = { exePath: '', name: '', scanDir: true, procs: [] };
 
 const ICONS = {
@@ -83,10 +87,18 @@ function renderMain() {
     const swCls = blocked ? 'switch blocked' : (a.enabled ? 'switch on' : 'switch');
     const stateText = blocked ? '阻断中' : (a.enabled ? '' : '已关闭');
     const stateCls = blocked ? 'app-state blocked' : (a.enabled ? 'app-state' : 'app-state off');
+    // The launch control only exists for an enabled app: starting a disabled
+    // one would run it without guard rules, which is the opposite of the point.
+    const isRunning = running.includes(a.name);
+    const busy = launchBusy === a.name;
+    const runBtn = a.enabled
+      ? `<button class="run-app${isRunning ? ' running' : ''}" data-run="${esc(a.name)}" data-running="${isRunning}" ${busy ? 'disabled' : ''} title="${isRunning ? '停止该受管应用' : '通过 ProcCage 启动（先注入 Hook）'}">${busy ? '…' : (isRunning ? '停止' : '启动')}</button>`
+      : '';
     return `<div class="app-row">
       <div class="app-icon ${iconCls}">${letter}</div>
       <div class="app-name" title="${esc(a.exe_path)}">${esc(a.name)}</div>
       ${stateText ? `<div class="${stateCls}">${stateText}</div>` : ''}
+      ${runBtn}
       <div class="${swCls}" data-app="${esc(a.name)}" data-enabled="${a.enabled}" title="启用或停用该应用"></div>
       <button class="remove-app" data-remove="${esc(a.name)}" title="移除应用" aria-label="移除 ${esc(a.name)}">×</button>
     </div>`;
@@ -158,6 +170,40 @@ function renderAdd() {
     </div>`;
 }
 
+function nodeCard() {
+  const members = state.nodeMembers || [];
+  const current = state.nodeCurrent || '';
+  const port = state.nodePort || 0;
+  const ready = !!state.nodeGroupReady;
+
+  let body;
+  if (!ready) {
+    // Not ready is the expected first-run state, not an error: show the setup
+    // pointer instead of a red banner.
+    body = `<div class="node-message">${esc(state.nodeError || '专用策略组未就绪')}</div>
+      <div class="node-hint">在 Clash Verge 的全局扩展脚本里启用 <code>ProcCage-Node</code> 组与 <code>${port || 7898}</code> 端口后，此处会列出节点。</div>`;
+  } else if (!members.length) {
+    body = `<div class="node-message">专用组已就绪，但没有成员节点</div>`;
+  } else {
+    const rows = members.map(name => {
+      const on = name === current;
+      const busy = nodeBusy === name;
+      return `<div class="node-item${on ? ' current' : ''}" data-node="${esc(name)}" title="${esc(name)}">
+        <span class="node-dot"></span>
+        <span class="node-name">${esc(name)}</span>
+        ${on ? '<span class="node-tag">当前</span>' : (busy ? '<span class="node-tag">切换中</span>' : '')}
+      </div>`;
+    }).join('');
+    body = `<div class="node-list">${rows}</div>
+      <div class="node-hint">只切换 <code>ProcCage-Node</code> 组${port ? ` · 专用端口 ${port}` : ''}</div>`;
+  }
+
+  return `<div class="field-card nodes-card">
+    <div class="field-row"><div class="field-label">ProcCage 专用节点</div><button class="btn-small" data-act="reload-nodes">刷新</button></div>
+    ${body}
+  </div>`;
+}
+
 function renderSettings() {
   const cfg = state.config || {};
   app.innerHTML = `
@@ -177,6 +223,7 @@ function renderSettings() {
           </div>
         </div>
       </div>
+      ${nodeCard()}
       <div class="field-card">
         <div class="field-row">
           <div class="field-label">禁止 UDP / QUIC</div>
@@ -191,10 +238,6 @@ function renderSettings() {
           <div class="switch ${state.silentStart ? 'on' : ''}" data-act="silent"></div>
         </div>
       </div>
-      <div class="field-card nodes-card">
-        <div class="field-row"><div class="field-label">Clash 可用节点</div><button class="btn-small" data-act="list-nodes">读取节点</button></div>
-        ${nodeError ? `<div class="node-message">${esc(nodeError)}</div>` : nodeCatalog ? `<div class="node-message">已读取 ${nodeCatalog.length} 个节点 · 独立接入尚未启用</div><div class="node-list">${nodeCatalog.map(n => `<div title="${esc(n.type)}">${esc(n.name)}</div>`).join('')}</div>` : '<div class="node-message">仅从本机读取，不修改现有节点选择</div>'}
-      </div>
       <div class="engine-card">
         <div class="engine-row"><div class="dot ${state.engineAlive ? '' : 'off'}"></div>本地中继 ${state.engineAlive ? '运行中' : '未运行'}</div>
         <div class="engine-link" data-act="opendir">打开配置目录</div>
@@ -208,11 +251,48 @@ function bindEvents() {
   app.querySelectorAll('[data-remove]').forEach(el => el.addEventListener('click', async () => {
     state = await RemoveApp(el.dataset.remove); render();
   }));
+  // Launch/stop re-reads the hosted list afterwards instead of flipping a flag:
+  // the backend owns the process table, and a failed launch must not leave the
+  // button claiming the app is running.
+  app.querySelectorAll('[data-run]').forEach(el => {
+    el.addEventListener('click', async () => {
+      const name = el.dataset.run;
+      if (!name || launchBusy) return;
+      launchBusy = name;
+      render();
+      try {
+        if (el.dataset.running === 'true') {
+          state = await StopApp(name);
+        } else {
+          state = await LaunchApp(name);
+        }
+      } catch (err) {
+        state = await GetState();
+        state.lastError = String(err && err.message ? err.message : err);
+      }
+      running = await RunningApps() || [];
+      launchBusy = '';
+      render();
+    });
+  });
   app.querySelectorAll('[data-app]').forEach(el => {
     el.addEventListener('click', async () => {
       const name = el.dataset.app;
       const enabled = el.dataset.enabled === 'true';
       state = await ToggleApp(name, !enabled);
+      render();
+    });
+  });
+  // Switching only ever names a member of the dedicated group; the backend
+  // re-validates membership before issuing the request.
+  app.querySelectorAll('[data-node]').forEach(el => {
+    el.addEventListener('click', async () => {
+      const name = el.dataset.node;
+      if (!name || nodeBusy || name === state.nodeCurrent) return;
+      nodeBusy = name;
+      render();
+      state = await SelectNode(name);
+      nodeBusy = '';
       render();
     });
   });
@@ -224,8 +304,8 @@ function bindEvents() {
         case 'hide': WindowHide(); break;
         case 'refresh-egress': el.disabled = true; el.textContent = '…'; state = await RefreshEgress(); render(); break;
         case 'back': view = 'main'; render(); break;
-        case 'settings': view = 'settings'; render(); break;
-        case 'list-nodes': el.disabled = true; el.textContent = '读取中…'; try { nodeCatalog = await ListClashNodes(); nodeError = ''; } catch (e) { nodeCatalog = null; nodeError = String(e); } render(); break;
+        case 'settings': view = 'settings'; state = await GetNodeGroup(); render(); break;
+        case 'reload-nodes': el.disabled = true; el.textContent = '读取中…'; state = await GetNodeGroup(); render(); break;
         case 'pick': pickExe(); break;
         case 'scan':
           addDraft.scanDir = !addDraft.scanDir;
@@ -275,10 +355,18 @@ async function pickExe() {
 async function init() {
   try {
     state = await GetState();
+    running = await RunningApps() || [];
   } catch (e) {
     state = { mode: 'online', apps: [], lastError: String(e) };
   }
-  EventsOn('state', s => { state = s; if (document.activeElement?.id !== 'portInput') render(); });
+  // The poll event carries the view state only, so the hosted list is refreshed
+  // alongside it; otherwise a process that exits on its own would keep showing
+  // a "stop" button for something that is already gone.
+  EventsOn('state', async s => {
+    state = s;
+    try { running = await RunningApps() || []; } catch (_) { /* keep last known */ }
+    if (document.activeElement?.id !== 'portInput') render();
+  });
   render();
 }
 init();

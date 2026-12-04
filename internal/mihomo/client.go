@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -290,8 +291,47 @@ func ListNodes(cfg LocalConfig) ([]Node, error) {
 	return nil, errors.New("无法读取本机 Clash 节点；请检查控制接口是否可用")
 }
 
-// selectManaged chooses a leaf in a dedicated, explicitly named group. It is not
-// used against a live controller until listener ownership has been verified.
+// Group describes the dedicated ProcCage proxy group as reported by Clash.
+type Group struct {
+	Name    string   `json:"name"`
+	Type    string   `json:"type"`
+	Current string   `json:"current"`
+	All     []string `json:"all"`
+}
+
+// managedGroup reads the dedicated group. Every operation in this file is
+// scoped to GroupName: the user's own groups are never selected or modified,
+// which is what keeps ProcCage from disturbing an existing setup.
+func (c *client) managedGroup() (*Group, error) {
+	req, err := http.NewRequest(http.MethodGet, c.address+"/proxies/"+url.PathEscape(GroupName), nil)
+	if err != nil {
+		return nil, errors.New("无法构造请求")
+	}
+	if c.secret != "" {
+		req.Header.Set("Authorization", "Bearer "+c.secret)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, errors.New("无法读取专用策略组")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, fmt.Errorf("未找到专用策略组 %s，请先启用 Clash Verge 扩展脚本", GroupName)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, errors.New("专用策略组不可用")
+	}
+	var g Group
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&g); err != nil {
+		return nil, errors.New("专用策略组格式无效")
+	}
+	if !strings.EqualFold(g.Type, "Selector") {
+		return nil, fmt.Errorf("%s 不是可选组，无法切换", GroupName)
+	}
+	return &g, nil
+}
+
+// selectManaged chooses a leaf inside the dedicated group only.
 func (c *client) selectManaged(name string) error {
 	nodes, err := c.list()
 	if err != nil {
@@ -307,27 +347,13 @@ func (c *client) selectManaged(name string) error {
 	if !allowed {
 		return errors.New("目标节点不可用或不是独立节点")
 	}
-	// The dedicated group must exist and explicitly contain the selected node.
-	req, _ := http.NewRequest(http.MethodGet, c.address+"/proxies/ProcCage", nil)
-	if c.secret != "" {
-		req.Header.Set("Authorization", "Bearer "+c.secret)
-	}
-	resp, err := c.http.Do(req)
+
+	// The node must be a declared member of the dedicated group. Checking the
+	// group contents rather than the global node list is what prevents a call
+	// from selecting something outside ProcCage's scope.
+	group, err := c.managedGroup()
 	if err != nil {
-		return errors.New("无法读取专用策略组")
-	}
-	var group struct {
-		Type string   `json:"type"`
-		All  []string `json:"all"`
-	}
-	if resp.StatusCode != http.StatusOK {
-		resp.Body.Close()
-		return errors.New("未找到 ProcCage 专用策略组")
-	}
-	err = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&group)
-	resp.Body.Close()
-	if err != nil || !strings.EqualFold(group.Type, "Selector") {
-		return errors.New("专用策略组不可用")
+		return err
 	}
 	member := false
 	for _, n := range group.All {
@@ -337,16 +363,17 @@ func (c *client) selectManaged(name string) error {
 		}
 	}
 	if !member {
-		return errors.New("节点不属于专用策略组")
+		return fmt.Errorf("节点不属于 %s 组", GroupName)
 	}
+
 	body, _ := json.Marshal(map[string]string{"name": name})
-	target := c.address + "/proxies/" + url.PathEscape("ProcCage")
-	req, _ = http.NewRequest(http.MethodPut, target, bytes.NewReader(body))
+	target := c.address + "/proxies/" + url.PathEscape(GroupName)
+	req, _ := http.NewRequest(http.MethodPut, target, bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	if c.secret != "" {
 		req.Header.Set("Authorization", "Bearer "+c.secret)
 	}
-	resp, err = c.http.Do(req)
+	resp, err := c.http.Do(req)
 	if err != nil {
 		return errors.New("无法切换专用节点")
 	}
@@ -355,4 +382,78 @@ func (c *client) selectManaged(name string) error {
 		return errors.New("Clash 未接受专用节点切换")
 	}
 	return nil
+}
+
+// withController runs fn against the first controller that responds. The named
+// pipe is preferred and verified; a loopback controller is only used when the
+// local user configured one explicitly.
+func withController(cfg LocalConfig, fn func(*client) error) error {
+	candidates := append([]string{}, discoveredPipes()...)
+	if cfg.Pipe != "" {
+		candidates = append(candidates, cfg.Pipe)
+	}
+	seen := map[string]bool{}
+	var lastErr error
+	for _, path := range candidates {
+		if seen[path] {
+			continue
+		}
+		seen[path] = true
+		c, err := verifiedPipeClient(path, cfg.Secret)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if err := fn(c); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+	}
+	if cfg.Controller != "" {
+		if c, err := tcpClient(cfg.Controller, cfg.Secret); err == nil {
+			if err := fn(c); err == nil {
+				return nil
+			} else {
+				lastErr = err
+			}
+		} else {
+			lastErr = err
+		}
+	}
+	if lastErr == nil {
+		lastErr = errors.New("无法连接本机 Clash 控制接口")
+	}
+	return lastErr
+}
+
+// ManagedGroup returns the dedicated group, including its members and the
+// currently selected node.
+func ManagedGroup(cfg LocalConfig) (*Group, error) {
+	var out *Group
+	err := withController(cfg, func(c *client) error {
+		g, err := c.managedGroup()
+		if err != nil {
+			return err
+		}
+		out = g
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// SelectNode switches the dedicated group to the named node. It refuses any
+// node that is not a member of that group, so the user's own selection in other
+// groups is untouched.
+func SelectNode(cfg LocalConfig, name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return errors.New("未指定节点")
+	}
+	return withController(cfg, func(c *client) error {
+		return c.selectManaged(name)
+	})
 }

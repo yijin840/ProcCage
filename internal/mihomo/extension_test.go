@@ -19,11 +19,11 @@ func TestBuildCandidatePreservesAndSeparates(t *testing.T) {
 		t.Fatalf("host settings changed")
 	}
 	groups := cfg["proxy-groups"].([]any)
-	if len(groups) != 2 || mappingName(groups[0]) != "Host" || mappingName(groups[1]) != "ProcCage" {
+	if len(groups) != 2 || mappingName(groups[0]) != "Host" || mappingName(groups[1]) != GroupName {
 		t.Fatal("bad groups")
 	}
 	l := cfg["listeners"].([]any)[0].(map[string]any)
-	if l["listen"] != "127.0.0.1" || l["proxy"] != "ProcCage" || l["port"] != 17890 {
+	if l["listen"] != "127.0.0.1" || l["proxy"] != GroupName || l["port"] != 17890 {
 		t.Fatalf("bad dedicated listener")
 	}
 	group := groups[1].(map[string]any)
