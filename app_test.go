@@ -32,3 +32,61 @@ func TestApplyStateDoesNotStartAfterQuit(t *testing.T) {
 		t.Fatal("rule update accepted after shutdown")
 	}
 }
+
+func TestDecideMode(t *testing.T) {
+	cases := []struct {
+		name       string
+		alive      bool
+		killSwitch bool
+		lockedIP   string
+		egressIP   string
+		latched    bool
+		wantMode   string
+		wantBadge  string
+		wantLatch  bool
+	}{
+		{"upstream down with kill switch", false, true, "", "", false, "offline", "代理离线", false},
+		{"upstream down without kill switch", false, false, "", "", false, "offline", "Clash 未运行", false},
+		{"alive and unlocked", true, true, "", "", false, "online", "规则未验证", false},
+		{"locked but probe failed", true, true, "1.2.3.4", "", false, "offline", "出口检测失败", false},
+		{"locked and matching", true, true, "1.2.3.4", "1.2.3.4", false, "online", "规则未验证", false},
+		{"locked and drifted", true, true, "1.2.3.4", "5.6.7.8", false, "drift", "IP 漂移", true},
+		{"drift stays latched after relock probe", true, true, "1.2.3.4", "1.2.3.4", true, "drift", "IP 漂移", true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			mode, badge, latch := decideMode(c.alive, c.killSwitch, c.lockedIP, c.egressIP, c.latched)
+			if mode != c.wantMode || badge != c.wantBadge || latch != c.wantLatch {
+				t.Fatalf("decideMode(%v,%v,%q,%q,%v) = (%q,%q,%v), want (%q,%q,%v)",
+					c.alive, c.killSwitch, c.lockedIP, c.egressIP, c.latched,
+					mode, badge, latch, c.wantMode, c.wantBadge, c.wantLatch)
+			}
+		})
+	}
+}
+
+// A failed egress probe must never be treated as a healthy lock.
+func TestDecideModeProbeFailureIsNotOnline(t *testing.T) {
+	mode, _, _ := decideMode(true, true, "1.2.3.4", "", false)
+	if mode == "online" {
+		t.Fatal("probe failure must not yield online")
+	}
+}
+
+func TestBlockedModeNeverBlocksOnline(t *testing.T) {
+	if blockedMode("online", true) {
+		t.Fatal("online must never hold a firewall block: it would stop proxied traffic")
+	}
+	if blockedMode("online", false) {
+		t.Fatal("online must never hold a firewall block")
+	}
+	if !blockedMode("offline", true) {
+		t.Fatal("offline with kill switch must block")
+	}
+	if blockedMode("offline", false) {
+		t.Fatal("offline without kill switch must not block")
+	}
+	if !blockedMode("drift", false) {
+		t.Fatal("drift must always block")
+	}
+}
