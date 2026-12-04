@@ -14,33 +14,43 @@ import (
 
 	"ProcCage/internal/config"
 	"ProcCage/internal/control"
+	"ProcCage/internal/discovery"
 	"ProcCage/internal/engine"
 	"ProcCage/internal/fallback"
 	"ProcCage/internal/tray"
+	"ProcCage/internal/winexec"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
 // ViewState 是前端三态：online / offline / drift
 type ViewState struct {
-	Mode        string       `json:"mode"` // online | offline | drift
-	Badge       string       `json:"badge"`
-	ClashText   string       `json:"clashText"`
-	ClashOK     bool         `json:"clashOK"`
-	Region      string       `json:"region"`
-	IPLocked    bool         `json:"ipLocked"`
-	SystemProxy bool         `json:"systemProxy"`
-	TUN         bool         `json:"tun"`
-	Apps        []config.App `json:"apps"`
-	EngineAlive bool         `json:"engineAlive"`
-	DriftFrom   string       `json:"driftFrom"`
-	DriftTo     string       `json:"driftTo"`
-	LastError   string       `json:"lastError"`
-	ClashPort   int          `json:"clashPort"`
-	KillSwitch  bool         `json:"killSwitch"`
-	BlockUDP    bool         `json:"blockUDP"`
-	BlockIPv6   bool         `json:"blockIPv6"`
-	SilentStart bool         `json:"silentStart"`
+	Mode            string       `json:"mode"` // online | offline | drift
+	Badge           string       `json:"badge"`
+	ClashText       string       `json:"clashText"`
+	ClashOK         bool         `json:"clashOK"`
+	Region          string       `json:"region"`
+	IPLocked        bool         `json:"ipLocked"`
+	SystemProxy     bool         `json:"systemProxy"`
+	TUN             bool         `json:"tun"`
+	Apps            []config.App `json:"apps"`
+	EngineAlive     bool         `json:"engineAlive"`
+	DriftFrom       string       `json:"driftFrom"`
+	DriftTo         string       `json:"driftTo"`
+	LastError       string       `json:"lastError"`
+	ClashPort       int          `json:"clashPort"`
+	KillSwitch      bool         `json:"killSwitch"`
+	BlockUDP        bool         `json:"blockUDP"`
+	BlockIPv6       bool         `json:"blockIPv6"`
+	SilentStart     bool         `json:"silentStart"`
+	EgressIP        string       `json:"egressIP"`
+	EgressRegion    string       `json:"egressRegion"`
+	EgressCity      string       `json:"egressCity"`
+	EgressOrg       string       `json:"egressOrg"`
+	EgressTimezone  string       `json:"egressTimezone"`
+	EgressSource    string       `json:"egressSource"`
+	EgressCheckedAt string       `json:"egressCheckedAt"`
+	EgressError     string       `json:"egressError"`
 }
 
 // App 是绑定到前端的后端对象
@@ -49,6 +59,7 @@ type App struct {
 	mu           sync.Mutex
 	applyMu      sync.Mutex
 	refreshMu    sync.Mutex
+	egressMu     sync.Mutex
 	cfgDir       string
 	binDir       string
 	store        *config.Store
@@ -95,6 +106,7 @@ func NewApp() *App {
 // startup 由 Wails 在窗口就绪时调用
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
+	_, configStatErr := os.Stat(a.store.Path())
 	cfg, err := a.store.Load()
 	if err != nil {
 		a.setError(err.Error())
@@ -102,6 +114,24 @@ func (a *App) startup(ctx context.Context) {
 	a.mu.Lock()
 	if cfg == nil {
 		cfg = &config.AppConfig{ClashPort: 7890, KillSwitch: true, BlockUDP: true, BlockIPv6: true, Apps: []config.App{}}
+	}
+	if os.IsNotExist(configStatErr) && err == nil {
+		cfg.Apps = discovery.Running()
+		for i := range cfg.Apps {
+			if cfg.Apps[i].ScanDir {
+				cfg.Apps[i].Processes = engine.ScanProcesses(cfg.Apps[i].ExePath, 3)
+			}
+		}
+		// Probe common Clash ports only on first launch; explicit settings are preserved.
+		for _, port := range []int{7890, 7897, 7891, 1080} {
+			if ok, _ := control.ClashAlive(port); ok {
+				cfg.ClashPort = port
+				break
+			}
+		}
+		if saveErr := a.store.Save(cfg); saveErr != nil {
+			a.state.LastError = "保存初始配置失败: " + saveErr.Error()
+		}
 	}
 	a.cfg = cfg
 	a.mu.Unlock()
@@ -118,6 +148,8 @@ func (a *App) startup(ctx context.Context) {
 
 	// 控制面轮询 + 引擎监控
 	go a.pollLoop()
+	go a.watchClash()
+	go a.egressInfoLoop()
 	go a.watchEngine()
 
 	// 启动时先检测上游，再决定规则。
@@ -147,6 +179,98 @@ func (a *App) pollLoop() {
 		case <-ticker.C:
 			a.refresh()
 		}
+	}
+}
+
+// egressInfoLoop collects optional display metadata independently of protection.
+func (a *App) egressInfoLoop() {
+	a.updateEgressInfo()
+	ticker := time.NewTicker(5 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-a.stopCh:
+			return
+		case <-ticker.C:
+			a.updateEgressInfo()
+		}
+	}
+}
+func (a *App) updateEgressInfo() {
+	a.egressMu.Lock()
+	defer a.egressMu.Unlock()
+	a.mu.Lock()
+	port := a.cfg.ClashPort
+	a.mu.Unlock()
+	info, err := control.ProbeEgress(port)
+	a.mu.Lock()
+	if port != a.cfg.ClashPort {
+		a.mu.Unlock()
+		return
+	}
+	if err != nil {
+		a.state.EgressError = "查询失败，显示上次结果"
+		if a.state.EgressCheckedAt == "" {
+			a.state.EgressError = "暂无出口信息"
+		}
+	} else {
+		a.state.EgressIP = info.IP
+		a.state.EgressRegion = info.Region
+		a.state.EgressCity = info.City
+		a.state.EgressOrg = info.Org
+		a.state.EgressTimezone = info.Timezone
+		a.state.EgressSource = info.Source
+		a.state.EgressCheckedAt = time.Now().Format("2006-01-02 15:04:05")
+		a.state.EgressError = ""
+	}
+	a.mu.Unlock()
+	a.notifyFrontend()
+}
+
+// RefreshEgress requests a fresh proxy-only metadata sample.
+func (a *App) RefreshEgress() ViewState { a.updateEgressInfo(); return a.GetState() }
+
+// watchClash is independent of the slower public-IP probe. It blocks managed
+// paths as soon as a SOCKS health check fails and serializes with engine changes.
+func (a *App) watchClash() {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	failed := false
+	for {
+		select {
+		case <-a.stopCh:
+			return
+		case <-ticker.C:
+		}
+		a.mu.Lock()
+		port, enabled := a.cfg.ClashPort, a.cfg.KillSwitch
+		a.mu.Unlock()
+		if !enabled {
+			failed = false
+			continue
+		}
+		ok, _ := control.ClashAlive(port)
+		if ok {
+			failed = false
+			continue
+		}
+		if failed {
+			continue
+		}
+		failed = true
+		a.mu.Lock()
+		a.state.Mode = "offline"
+		a.state.ClashOK = false
+		a.state.Badge = "上游离线"
+		a.state.ClashText = fmt.Sprintf("Clash :%d 无响应", port)
+		if a.state.EgressCheckedAt != "" {
+			a.state.EgressError = "代理离线 · 显示上次结果"
+		} else {
+			a.state.EgressError = "代理离线 · 暂无出口信息"
+		}
+		a.mu.Unlock()
+		_ = a.ApplyState("offline")
+		a.notifyFrontend()
 	}
 }
 
@@ -198,7 +322,7 @@ func (a *App) refresh() {
 
 	alive, _ := control.ClashAlive(cfg.ClashPort)
 	var egress *control.EgressInfo
-	if alive {
+	if alive && cfg.LockedIP != "" {
 		egress, _ = control.ProbeEgress(cfg.ClashPort)
 	}
 
@@ -298,7 +422,7 @@ func (a *App) ApplyState(mode string) error {
 		}
 	}
 	if cfg == nil {
-		return fmt.Errorf("config not loaded")
+		return fmt.Errorf("配置尚未加载")
 	}
 
 	engineMode := engine.ModeOnline
@@ -325,6 +449,18 @@ func (a *App) ApplyState(mode string) error {
 		}
 	}
 	if mode == "online" || (mode == "offline" && !cfg.KillSwitch) {
+		// Never remove the emergency block based on a stale successful probe.
+		a.mu.Lock()
+		currentPort, currentKill := a.cfg.ClashPort, a.cfg.KillSwitch
+		a.mu.Unlock()
+		if currentKill {
+			ok, _ := control.ClashAlive(currentPort)
+			if !ok || currentPort != cfg.ClashPort {
+				err := fmt.Errorf("上游不可用，保留阻断")
+				a.setError(err.Error())
+				return err
+			}
+		}
 		if err := a.firewall.UnblockAll(); err != nil {
 			a.setError(err.Error())
 			return err
@@ -545,7 +681,7 @@ func (a *App) RelockIP() ViewState {
 
 func setAutoStart(enabled bool) error {
 	if !enabled {
-		out, err := exec.Command("schtasks.exe", "/Delete", "/TN", "ProcCage", "/F").CombinedOutput()
+		out, err := winexec.Command("schtasks.exe", "/Delete", "/TN", "ProcCage", "/F").CombinedOutput()
 		if err != nil {
 			return fmt.Errorf("关闭开机启动失败: %s", strings.TrimSpace(string(out)))
 		}
@@ -555,7 +691,7 @@ func setAutoStart(enabled bool) error {
 	if err != nil {
 		return err
 	}
-	out, err := exec.Command("schtasks.exe", "/Create", "/TN", "ProcCage", "/SC", "ONLOGON", "/RL", "HIGHEST", "/TR", `"`+exe+`" --silent`, "/F").CombinedOutput()
+	out, err := winexec.Command("schtasks.exe", "/Create", "/TN", "ProcCage", "/SC", "ONLOGON", "/RL", "HIGHEST", "/TR", `"`+exe+`" --silent`, "/F").CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("设置开机启动失败: %s", strings.TrimSpace(string(out)))
 	}

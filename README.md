@@ -1,84 +1,87 @@
 # ProcCage
 
-> **开发预览：保护机制尚未完成真实环境验收，不能保证无泄漏。** 请勿用于依赖防泄漏的场景。
+ProcCage 是一个面向 Windows 的轻量级中文托盘工具，目标是让选定的应用通过本机 Clash/Mihomo SOCKS5 端口连接，而其他应用保持原有网络路径。它使用 Go 和 Wails 构建桌面界面，并调用 ProxyBridge 引擎处理进程级转发。
 
-Windows 单应用网络隔离托盘：只让指定应用（Antigravity / ChatGPT / Codex CLI / Chrome AI）经 Clash 节点出口，其余程序保持本地直连；Clash 离线或出口漂移时自动熔断，防止回退本地宽带。
+> **当前状态：开发中，尚未通过完整防泄漏验收。** 不要依赖本项目保护敏感流量，也不要将引擎运行、界面提示或单次 IP 查询视作安全保证。引擎崩溃、程序退出、旧连接、DNS、UDP、IPv6 及子进程等情况仍需在隔离环境逐项验证。
 
-架构：**一壳一引擎**。自己只写 Go + Wails 托盘壳（控制面 + 编排 + 兜底），数据面复用 `ProxyBridge_CLI.exe`（WinDivert 内核引擎，MIT）。不写任何驱动和改包代码。
+## 项目适合做什么
 
-完整设计依据见 [DESIGN.md](./DESIGN.md)。
+- 管理需要走代理的 Windows 应用，并尝试让未纳入规则的应用保持直连。
+- 观察本机 SOCKS5 端口、系统代理和 TUN 状态，提示异常。
+- 在代理出口发生变化时提示，并允许重新锁定出口 IP。
+- 查看代理出口 IP、地区、网络归属和查询时间。信息经本机 SOCKS5 代理获取，约每五分钟更新，也可手动刷新；数据源不可用时显示未知或上次结果。
+- 使用应用级开关、添加和移除应用，以及配置 UDP、IPv6 和开机启动选项。
 
-## 目录结构
+ProcCage 不提供代理节点，也不是 VPN、虚拟机或完整的应用沙箱。它不会自动安装 Clash，不修改 Clash 的节点配置；默认使用本机 SOCKS5 端口，首次创建配置时会尝试检测常见端口。
 
+## 工作方式
+
+```text
+受管应用 → ProxyBridge / WinDivert → Clash SOCKS5 → 代理节点
+其他应用 → 不匹配 ProcCage 规则 → 系统原有网络路径
+                   ↑
+          ProcCage 托盘与状态监控
 ```
-ProcCage/
-├── build/bin/ProcCage.exe      主程序（已编译）
-├── build/bin/bin/              ← 与 ProcCage.exe 同目录下的 bin，放置引擎文件
-│   ├── ProxyBridge_CLI.exe
-│   ├── ProxyBridgeCore.dll
-│   ├── WinDivert.dll
-│   └── WinDivert64.sys
-├── build/bin/data/             运行时生成
-│   ├── config.json
-│   └── proccage-*.pbprofile
-└── internal/                   Go 源码
+
+正常规则尝试让受管程序的 TCP 连接走代理，并根据设置阻断 UDP 和 IPv6。代理不可用或出口漂移时，ProcCage 尝试切换到阻断规则；引擎切换或异常退出时，也会尝试通过 Windows 防火墙阻断已知应用路径。**这不是已验证的无泄漏保证**：引擎与防火墙接管之间存在时间窗口，辅助进程覆盖及 DNS 等流量仍需验证。
+
+## 运行环境
+
+- Windows 10/11，x64；需要 WebView2 运行时。
+- 本机已安装并启动 Clash/Mihomo，且配置了可用的 SOCKS5 或混合端口。
+- 为符合本项目的预期使用方式，关闭 Clash 的系统代理和 TUN。
+- ProxyBridge 4.3.0 Windows 版及其 WinDivert 依赖；加载驱动需要管理员权限。
+
+首次创建配置时会尝试发现正在运行的 Codex 桌面进程、常见位置的 Antigravity 和常见 SOCKS5 端口。自动发现仅覆盖已识别的进程和路径；已存在配置不会被自动覆盖，也不能保证发现所有子进程。
+
+## 准备转发引擎
+
+本仓库不包含 ProxyBridge 或 WinDivert 的二进制文件。可从 [ProxyBridge 官方 Windows 4.3.0 发布页](https://github.com/InterceptSuite/ProxyBridge/releases/tag/v4.3.0_Windows) 获取官方安装包，并参考其说明安装到默认位置 `C:\Program Files\ProxyBridge`。
+
+也可以从官方安装包中取得下列文件，放到 **`ProcCage.exe` 所在目录的 `bin` 子目录**，四个文件须来自兼容版本：
+
+```text
+ProcCage.exe
+bin/
+├── ProxyBridge_CLI.exe
+├── ProxyBridgeCore.dll
+├── WinDivert.dll
+└── WinDivert64.sys
 ```
 
-## 安装
-
-1. 从 `github.com/InterceptSuite/ProxyBridge` 的 Releases 下载 Windows 预编译包（或用官方 GUI 安装器装到 `C:\Program Files\ProxyBridge`）。
-2. 把以下 4 个文件复制到 `ProcCage.exe` 所在目录的 `bin/` 子目录（或安装到 `C:\Program Files\ProxyBridge`）：
-   - `ProxyBridge_CLI.exe`
-   - `ProxyBridgeCore.dll`
-   - `WinDivert.dll`
-   - `WinDivert64.sys`
-3. 以**管理员身份**运行 `build/bin/ProcCage.exe`（manifest 已设 `requireAdministrator`；WinDivert 驱动需要管理员）。
-4. 确认 Clash 已开、节点已选、**系统代理和 TUN 都关闭**（只开本地 SOCKS5 端口，默认 7890）。
-
-> 若杀软报 WinDivert 为 HackTool，需加白名单，否则引擎起不来。
+然后以管理员身份启动 `ProcCage.exe`。Windows 可能显示系统权限确认；应用本身执行后台命令时不应弹出控制台窗口。
 
 ## 使用
 
-- 托盘图标单击 → 显示窗口；点窗口 X → 隐藏到托盘；设置页"退出"才真正退出。
-- 主界面状态灯：绿色=正常代理，红色=已熔断（Clash 离线），橙色=IP 漂移告警。
-- 应用开关：开启则该应用 TCP 走代理、UDP/IPv6 按设置阻断；关闭则完全直连，不影响其他程序。
-- `+ 添加应用`：选 `.exe`，默认扫描同目录子进程（排除 node/python/git 等通用进程），合并进同一条规则。
-- 设置页：改 Clash 端口、重锁/解锁出口 IP、协议清洗开关、查看引擎存活、打开配置目录。
+1. 启动 Clash，确认其 SOCKS5 端口；在 Clash 中关闭系统代理和 TUN。
+2. 启动 ProcCage，在设置中确认端口。若未自动发现目标应用，点击“添加应用”并选择其 `.exe`。
+3. 检查应用列表与开关。目录扫描会查找部分同目录或子目录程序，它不是完整的动态进程树追踪。
+4. 根据需要在设置中锁定出口 IP。出口卡片显示最近一次经代理查询到的数据，地区和运营商可能不可用；它不检测 DNS、WebRTC、IP 纯净度或账户风险。
+5. 点击右上角“×”隐藏到托盘；点击主界面“退出”或设置页“退出 ProcCage”彻底退出。
 
-## PoC 验收（必须按顺序做）
+**退出行为：**程序会停止由它管理的引擎并尝试清理应急防火墙规则。退出后不再提供进程代理保护，受管程序可能使用系统原有网络路径。请先关闭不应直连的应用。
 
-### 1. 正常通
-开 Clash（关系统代理与 TUN）→ 开 ProcCage → 启动 Antigravity 或在受管应用里 curl → 出口 IP = 节点 IP；同时普通浏览器/微信仍是本地 IP。
+## 安全与已知限制
 
-### 2. 熔断稳
-保持 Kill Switch 开启，直接退出 Clash → 2 秒内状态条变红显示"Clash 未运行"，受管应用请求失败（确认没有回退本地直连）。
+- **未完成防泄漏验收。** 对正在运行的真实应用尚未证明故障前后没有直连；引擎退出、切换规则和后台服务故障均存在竞态。
+- **子进程覆盖不完整。** 扫描按目录和程序名进行，不自动保证覆盖安装目录外或未来启动的所有子进程；同名程序也可能受到影响。通用的 `node.exe`、`python.exe` 等默认排除。
+- **旧连接不等于新连接。** 启动保护前已经建立的连接可能不按新规则处理，建议在验证保护后重新启动目标应用。
+- **DNS、UDP、IPv6 未完成实测。** 阻断选项和出口 IP 卡片不是 DNS/WebRTC 泄漏测试；系统 DNS 服务和特殊协议可能不归属于目标进程。
+- **IP 漂移检测有间隔。** 从出口变化到检测并应用规则之间可能有请求发出，不能承诺即时阻断。
+- **网络环境可能影响判断。** 系统代理、TUN、VPN、防火墙、其他流量过滤器及杀毒软件可能改变行为或阻止引擎运行。
+- **Windows 防火墙状态会被修改。** ProcCage 以 `ProcCage-Emergency-` 前缀管理应急规则；ProxyBridge 自身也可能创建入站规则。异常退出后应检查残留规则。
 
-### 3. 恢复快
-重新打开 Clash → 2 秒内自动恢复绿灯，受管应用恢复联网。
+安全问题请参阅 [SECURITY.md](SECURITY.md)。
 
-### 4. 引擎异常兜底（针对"引擎死了=全量直连"缺口）
-在受管应用持续请求时，任务管理器强杀 `ProxyBridge_CLI.exe` → ProcCage 应立即为受管应用写 Windows 防火墙出站 BLOCK 规则，请求失败；重启引擎验证出口后规则删除、联网恢复。
+## 配置与隐私
 
-> 这 4 项没跑过之前，不能说"0 泄露"，只能说"规则已配置，未验证"。
+配置保存在 `ProcCage.exe` 所在目录的 `data/config.json`；生成的引擎规则也位于该目录。配置可能包含本机应用路径及锁定的出口 IP，不应公开提交或随意分享。运行数据、生成的规则和第三方引擎二进制已在 `.gitignore` 中排除。
 
-## 已知边界（v1 不做）
+出口信息查询会通过配置的本机 SOCKS5 代理请求第三方服务（IPinfo、Cloudflare、ifconfig.me 或 icanhazip.com）；对应服务可以看到代理的出口地址。查询结果为外部服务的估计，不代表安全等级或账户可用性。
 
-- **先开连接器、再开目标软件**：WinDivert 无法接管启动前已建立的旧 TCP 长连接。
-- **不解密加密 DoH**：包层看不到域名内容；靠 TCP 全进代理 + UDP 全封保证出口不跑本地宽带。
-- **不做 ETW 进程树追踪**：用同目录 `.exe` 静态扫描代替；装在别处且非同目录的子进程可能漏网。
-- **不做 WFP 原生过滤器**：兜底用 Windows 防火墙规则（按 AppID 限定，条件触发）。
-- 检测到系统代理或 TUN 开启只做界面提示，不自动关闭。
+## 从源码构建
 
-## 未验证项（需 PoC 确认）
-
-1. 多进程分号拼接在 `.pbprofile` 的 `ProcessName` 字段是否对 CLI 生效（文档只在 GUI 章节写明）。
-2. `LocalhostViaProxy` 字段大小写（文档 schema 为 `LocalhostViaProxy`）。
-3. WinDivert 驱动反复加载的竞态：连续切换 online/offline 10 次是否出现 `ERROR_HOST_UNREACHABLE`。
-4. 出口探测服务（ipinfo.io / 1.1.1.1）在当前节点下是否可达。
-
-## 开发
-
-需要 Windows、Go 1.23 或更新版本、Node.js 22、WebView2 和 Wails CLI 2.12。源码仓库不包含生成的前端资源或第三方引擎；全新检出后先构建前端，再编译 Go：
+依赖：Windows、Go 1.23 或更新版本、Node.js 22、WebView2 和 Wails CLI 2.12。全新检出后，先生成前端资源，再执行 Go 测试或构建：
 
 ```powershell
 cd frontend
@@ -86,21 +89,49 @@ npm ci
 npm run build
 cd ..
 go test ./...
-go build ./...
-
-# 开发模式（热重载）
-wails dev
-
-# 生产构建
+go vet ./...
+go install github.com/wailsapp/wails/v2/cmd/wails@v2.12.0
 wails build
 ```
 
+默认可执行文件为 `build/bin/ProcCage.exe`。引擎文件不包含在构建中，需要按前文准备。开发模式可运行 `wails dev`。首次运行会创建 `build/bin/data/`，不会自动将其提交到 Git。
+
+## 测试与验收
+
+`go test ./...` 覆盖配置读写、SOCKS5 握手、部分规则生成、进程发现和后台命令。可选的出口查询测试需要已有 SOCKS5 服务：
+
+```powershell
+$env:PROCCAGE_TEST_SOCKS_PORT = '7897'  # 替换为自己的端口
+go test -count=1 -run TestLiveProxyEgress -v ./internal/control
+Remove-Item Env:PROCCAGE_TEST_SOCKS_PORT
+```
+
+真实验收应在可恢复的独立测试环境中，使用不同名称的受管与对照测试程序，以及可检查来源 IP 的测试服务。分别记录正常分流、Clash 断开与恢复、出口漂移、引擎崩溃、目标子进程、DNS、UDP、IPv6、应用退出和防火墙清理结果。不能用“客户端请求失败”单独证明服务端没有收到直连请求。
+
+仓库中的 `tools/poc` 是用于手工实验的测试辅助程序，不会随应用发布。现阶段测试不覆盖真实故障下的零泄漏，发布前必须补齐。
+
+## 目录结构
+
+```text
+├── app.go                 应用状态和前后端接口
+├── main.go                Wails 入口
+├── frontend/              中文界面和 Wails 绑定
+├── internal/config/       配置持久化
+├── internal/control/      端口、系统状态和出口查询
+├── internal/discovery/    常见目标应用发现
+├── internal/engine/       ProxyBridge 配置与进程管理
+├── internal/fallback/     防火墙应急规则
+├── internal/tray/         Windows 托盘
+├── internal/winexec/      后台系统命令
+├── tools/poc/             独立测试辅助程序
+├── build/                 窗口图标、构建和安装资源
+└── .github/workflows/     Windows 自动构建和测试
+```
+
+## 参与贡献
+
+欢迎报告缺陷、完善中文文案和提供可复现测试。请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)，涉及安全的问题请按 [SECURITY.md](SECURITY.md) 处理。
+
 ## 许可证
 
-本项目采用 [Apache License 2.0](LICENSE)。ProxyBridge 及 WinDivert 是独立第三方项目，使用和分发时请分别遵守其许可证；本仓库不包含其二进制文件。
-
-## 当前实现与验证边界
-
-规则切换前会尝试为已启用应用及扫描到的辅助程序安装防火墙阻断，切换完成后在正常态移除阻断。引擎异常退出时也会尝试阻断。启动项通过任务计划程序以最高权限运行 `--silent`。
-
-本项目尚未在真实 ProxyBridge、Clash 和管理员权限环境下完成端到端验证。引擎进程存活不代表驱动已成功接管流量；引擎异常退出至防火墙规则生效之间仍有时间窗口。出口探测存在网络超时，不能保证两秒内完成所有状态切换。请勿将当前版本作为无泄漏保证，需先完成上面的 PoC。
+本项目采用 [Apache License 2.0](LICENSE)。ProxyBridge、WinDivert、Wails 和其他第三方组件有各自的许可证与分发要求；使用或分发它们时请分别查阅其上游说明。

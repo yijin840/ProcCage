@@ -44,6 +44,14 @@ export namespace main {
 	    blockUDP: boolean;
 	    blockIPv6: boolean;
 	    silentStart: boolean;
+	    egressIP: string;
+	    egressRegion: string;
+	    egressCity: string;
+	    egressOrg: string;
+	    egressTimezone: string;
+	    egressSource: string;
+	    egressCheckedAt: string;
+	    egressError: string;
 
 	    static createFrom(source: any = {}) {
 	        return new ViewState(source);
@@ -69,6 +77,14 @@ export namespace main {
 	        this.blockUDP = source["blockUDP"];
 	        this.blockIPv6 = source["blockIPv6"];
 	        this.silentStart = source["silentStart"];
+	        this.egressIP = source["egressIP"];
+	        this.egressRegion = source["egressRegion"];
+	        this.egressCity = source["egressCity"];
+	        this.egressOrg = source["egressOrg"];
+	        this.egressTimezone = source["egressTimezone"];
+	        this.egressSource = source["egressSource"];
+	        this.egressCheckedAt = source["egressCheckedAt"];
+	        this.egressError = source["egressError"];
 	    }
 
 		convertValues(a: any, classs: any, asMap: boolean = false): any {

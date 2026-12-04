@@ -141,3 +141,24 @@ body {
 .footer { padding-left:10px; padding-right:8px; }
 .footer-right { gap:5px; }
 .footer-label { font-size:11px; }
+
+.engine-download { margin-top:6px; background:transparent; color:#fff; border:1px solid #aa666a; border-radius:5px; padding:4px 8px; cursor:pointer; }
+
+.dot.checking { background:#e8af55; box-shadow:0 0 10px #e8af5588; }
+.badge.checking { background:#574427; color:#ffd58d; }
+.network-warning { padding:8px 11px; background:#342b1d; border:1px solid #624d2a; border-radius:8px; color:#efc77d; font-size:11px; line-height:1.4; }
+.footer-label span { color:#87939f; font-size:10px; margin-left:2px; }
+.app-name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.app-state { white-space:nowrap; font-size:10px; }
+
+.brand { gap:8px; }
+.brand-mark { width:30px; height:30px; display:block; }
+.brand .dot { width:7px; height:7px; margin-left:0; }
+.egress-card { padding:10px 12px; border:1px solid #2c3d3b; border-radius:10px; background:linear-gradient(125deg,#1c302d,#1d252b); overflow:hidden; }
+.egress-heading { display:flex; align-items:center; gap:6px; color:#a8c3b7; font-size:11px; font-weight:600; letter-spacing:.03em; }
+.egress-symbol { color:#65dbab; font-size:15px; }
+.refresh-egress { margin-left:auto; border:0; background:transparent; color:#a8c3b7; font-size:19px; line-height:1; cursor:pointer; }
+.refresh-egress:hover { color:#fff; }
+.egress-main { margin-top:3px; font-size:16px; font-weight:600; letter-spacing:.02em; font-variant-numeric:tabular-nums; }
+.egress-detail { margin-top:3px; color:#bac8c2; font-size:11px; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.egress-meta { margin-top:5px; color:#778e86; font-size:10px; }

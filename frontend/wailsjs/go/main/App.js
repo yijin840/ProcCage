@@ -34,6 +34,10 @@ export function Refresh() {
   return window['go']['main']['App']['Refresh']();
 }
 
+export function RefreshEgress() {
+  return window['go']['main']['App']['RefreshEgress']();
+}
+
 export function RelockIP() {
   return window['go']['main']['App']['RelockIP']();
 }

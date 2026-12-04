@@ -53,7 +53,12 @@ func (t *Tray) Run() error {
 	className, _ := windows.UTF16PtrFromString("ProcCageTrayClass")
 	windowName, _ := windows.UTF16PtrFromString("ProcCageTray")
 
-	hIcon, _, _ := procLoadIcon.Call(0, idiApplication)
+	instance, _, _ := procGetModule.Call(0)
+	// Wails embeds the application icon with resource identifier 3.
+	hIcon, _, _ := procLoadIcon.Call(instance, 3)
+	if hIcon == 0 {
+		hIcon, _, _ = procLoadIcon.Call(0, idiApplication)
+	}
 	t.icon = windows.Handle(hIcon)
 
 	wndProc := windows.NewCallback(func(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {

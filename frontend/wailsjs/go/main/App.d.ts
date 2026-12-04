@@ -18,6 +18,8 @@ export function Quit():Promise<void>;
 
 export function Refresh():Promise<main.ViewState>;
 
+export function RefreshEgress():Promise<main.ViewState>;
+
 export function RelockIP():Promise<main.ViewState>;
 
 export function RemoveApp(arg1:string):Promise<main.ViewState>;
