@@ -10,28 +10,82 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
+
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
           cache: npm
           cache-dependency-path: frontend/package-lock.json
+
+      # The hook DLL is compiled from native/hook with MinGW. MSYS2 provides a
+      # 64-bit gcc on PATH for the build steps below.
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc
+
       - name: Install frontend dependencies
         working-directory: frontend
         run: npm ci
+
       - name: Build frontend assets for Go embed
         working-directory: frontend
         run: npm run build
+
+      # Vet the application only. The PoC under tools/poc does raw Win32 pointer
+      # conversion that `go vet` flags as unsafeptr; it is test scaffolding, not
+      # shipped code, and is excluded deliberately.
+      - name: Run go vet
+        shell: pwsh
+        run: |
+          $pkgs = go list ./... | Where-Object { $_ -notmatch 'tools/poc' }
+          go vet $pkgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Run Go tests
         run: go test ./...
+
+      - name: Build hook64.dll
+        shell: pwsh
+        run: ./native/build-hook.ps1 -CC "C:\msys64\mingw64\bin\gcc.exe"
+
       - name: Run Go race detector
         run: go test -race ./...
         env:
           CGO_ENABLED: '1'
+
       - name: Install Wails CLI
         run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.12.0
+
+      # wails build clears build/bin, so the hook is rebuilt into the output
+      # directory afterwards.
       - name: Build Windows application
         run: wails build
+
+      - name: Place hook DLL next to the executable
+        shell: pwsh
+        run: ./native/build-hook.ps1 -CC "C:\msys64\mingw64\bin\gcc.exe" -OutDir "build/bin/bin"
+
+      - name: Verify release artifacts
+        shell: pwsh
+        run: |
+          $exe = "build/bin/ProcCage.exe"
+          $dll = "build/bin/bin/hook64.dll"
+          if (-not (Test-Path $exe)) { throw "missing $exe" }
+          if (-not (Test-Path $dll)) { throw "missing $dll" }
+          Write-Host "Artifacts present:"
+          Get-Item $exe, $dll | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ProcCage-windows-x64
+          path: |
+            build/bin/ProcCage.exe
+            build/bin/bin/hook64.dll
+          if-no-files-found: error

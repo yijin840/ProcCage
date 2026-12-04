@@ -2,6 +2,7 @@ package main
 
 import (
 	"ProcCage/internal/config"
+	"ProcCage/internal/launcher"
 	"os"
 	"path/filepath"
 	"testing"
@@ -73,20 +74,20 @@ func TestDecideModeProbeFailureIsNotOnline(t *testing.T) {
 	}
 }
 
-func TestBlockedModeNeverBlocksOnline(t *testing.T) {
-	if blockedMode("online", true) {
-		t.Fatal("online must never hold a firewall block: it would stop proxied traffic")
+// With the inline hook the guard block is permanent, so the old conditional
+// contract is gone. What must still hold is that a launch is refused when the
+// hook DLL is absent: letting the process run unhooked would mean a direct
+// connection.
+func TestLaunchAppRefusedWithoutHookDLL(t *testing.T) {
+	app := &App{cfg: &config.AppConfig{Apps: []config.App{{Name: "x", Enabled: true, ExePath: "x.exe"}}}, managed: map[string]*launcher.Process{}}
+	if _, err := app.LaunchApp("x"); err == nil {
+		t.Fatal("launch must be refused when no hook DLL is configured")
 	}
-	if blockedMode("online", false) {
-		t.Fatal("online must never hold a firewall block")
-	}
-	if !blockedMode("offline", true) {
-		t.Fatal("offline with kill switch must block")
-	}
-	if blockedMode("offline", false) {
-		t.Fatal("offline without kill switch must not block")
-	}
-	if !blockedMode("drift", false) {
-		t.Fatal("drift must always block")
+}
+
+func TestLaunchAppRefusedForUnknownApp(t *testing.T) {
+	app := &App{cfg: &config.AppConfig{Apps: []config.App{}}, managed: map[string]*launcher.Process{}}
+	if _, err := app.LaunchApp("missing"); err == nil {
+		t.Fatal("launch must be refused for an unknown application")
 	}
 }

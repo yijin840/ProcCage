@@ -11,6 +11,8 @@ export function ConfigPath():Promise<string>;
 
 export function GetState():Promise<main.ViewState>;
 
+export function LaunchApp(arg1:string):Promise<main.ViewState>;
+
 export function ListClashNodes():Promise<Array<mihomo.Node>>;
 
 export function OpenConfigDir():Promise<void>;
@@ -27,8 +29,12 @@ export function RelockIP():Promise<main.ViewState>;
 
 export function RemoveApp(arg1:string):Promise<main.ViewState>;
 
+export function RunningApps():Promise<Array<string>>;
+
 export function ScanPreview(arg1:string,arg2:boolean):Promise<Array<string>>;
 
 export function SetConfig(arg1:Record<string, any>):Promise<main.ViewState>;
+
+export function StopApp(arg1:string):Promise<main.ViewState>;
 
 export function ToggleApp(arg1:string,arg2:boolean):Promise<main.ViewState>;
