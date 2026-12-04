@@ -45,15 +45,26 @@ type mapEntry struct {
 type hostRecord struct {
 	fake  uint32
 	host  [256]byte
+	seq   uint32
 	inUse int32
 }
 
+const fakeSlots = 4096
+
+// The layout must match SharedState in hook/proccage_hook.c exactly.
 type sharedState struct {
 	relayPort  uint16
+	_          [2]byte // padding so relayReady is 4-byte aligned
 	relayReady int32
 	entryCount int32
+	dnsPort    int32
+	blockUDP   int32
+	blockIPv6  int32
+	fakeDNS    int32
+	fakeSeq    int32
+	ringPos    int32
 	entries    [maxEntries]mapEntry
-	hosts      [128]hostRecord
+	fake       [fakeSlots]hostRecord
 }
 
 var (
@@ -69,11 +80,23 @@ var (
 func main() {
 	listen := flag.String("listen", "127.0.0.1:17799", "relay listen address")
 	up := flag.String("upstream", "127.0.0.1:17788", "upstream SOCKS5 address")
+	blockUDP := flag.Bool("block-udp", true, "drop non-loopback UDP")
+	blockIPv6 := flag.Bool("block-ipv6", true, "refuse IPv6 connects")
+	fakeDNS := flag.Bool("fake-dns", true, "answer DNS with Fake-IP")
 	flag.Parse()
 	upstream = *up
 
 	if err := openShared(); err != nil {
 		log.Fatalf("shared mapping: %v", err)
+	}
+
+	dnsPort := 0
+	if *fakeDNS {
+		p, err := startDNS()
+		if err != nil {
+			log.Fatalf("dns synthesizer: %v", err)
+		}
+		dnsPort = p
 	}
 
 	ln, err := net.Listen("tcp", *listen)
@@ -85,10 +108,16 @@ func main() {
 
 	stateMu.Lock()
 	state.relayPort = uint16(port)
+	state.dnsPort = int32(dnsPort)
+	state.blockUDP = boolToInt32(*blockUDP)
+	state.blockIPv6 = boolToInt32(*blockIPv6)
+	state.fakeDNS = boolToInt32(*fakeDNS)
 	atomicStore(&state.relayReady, 1)
 	stateMu.Unlock()
 
 	log.Printf("[relay] listening on %s, upstream %s", ln.Addr(), upstream)
+	log.Printf("[relay] switches: blockUDP=%v blockIPv6=%v fakeDNS=%v dnsPort=%d",
+		*blockUDP, *blockIPv6, *fakeDNS, dnsPort)
 	log.Printf("[relay] ready flag published (port=%d)", port)
 
 	sig := make(chan os.Signal, 1)
@@ -113,8 +142,16 @@ func main() {
 	}
 }
 
+func boolToInt32(b bool) int32 {
+	if b {
+		return 1
+	}
+	return 0
+}
+
 func atomicStore(p *int32, v int32) {
-	*(*int32)(unsafe.Pointer(p)) = v
+	// A 4-byte aligned store is atomic on x64; no unsafe indirection needed.
+	*p = v
 }
 
 func openShared() error {
@@ -190,8 +227,8 @@ func handle(client net.Conn) {
 	// (ATYP=0x03) and remote DNS is used - no local DNS leak.
 	if host == "" && state != nil {
 		stateMu.Lock()
-		for i := range state.hosts {
-			r := &state.hosts[i]
+		for i := range state.fake {
+			r := &state.fake[i]
 			if r.inUse != 0 && r.fake == e.origAddr {
 				host = cString(r.host[:])
 				break

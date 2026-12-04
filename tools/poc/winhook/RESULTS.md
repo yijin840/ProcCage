@@ -84,11 +84,37 @@ powershell -ExecutionPolicy Bypass -File tools\poc\winhook\verify-firewall.ps1
 
 ## 3. 已知限制
 
-1. **Fake-IP 映射表是 PoC 级实现**：共享内存中 128 条上限，无淘汰机制；生产版需要 LRU 和 TTL。
-2. **未处理纯 Go resolver（`netgo` 标签）**：它自己构造 DNS UDP 报文，不走 `GetAddrInfoW`。PoC 中 Go 默认走系统 resolver（已实测命中）。生产版需补 `sendto`/`WSASendTo` 的 DNS 拦截。
+### Stage A 已补齐（2026-12-04 晚）
+
+| 项 | 实现 | 实测结果 |
+|---|---|---|
+| UDP 阻断 | Hook `sendto`/`WSASendTo`，非回环丢弃并返回 `WSAECONNREFUSED` | 未注入 `NO-REPLY` → 注入 `BLOCKED` |
+| UDP 53 合成 | Hook `connect` 把 UDP:53 改写到本地合成器；中继按查询应答 A→Fake-IP、AAAA→NODATA | netgo 解析 `example.com` 得到 `198.18.0.1`，relay 日志 `A -> fake 198.18.0.1` |
+| IPv6 阻断 | `connect`/`ConnectEx` 遇 `AF_INET6` 返回 `WSAEAFNOSUPPORT`；`GetAddrInfoW` 过滤 AAAA | 未注入 `LEAKED` → 注入 `BLOCKED` |
+| DnsQuery_W/Ex | 改写 `DNS_RECORDW` 链表中 A 记录的 `IpAddress` | 未注入 `198.18.2.18`(Clash) → 注入 `198.18.0.1`(本合成器) |
+| 环形 Fake-IP 表 | 4096 槽定长，`fakeSeq`/`ringPos` 共享计数器，环形覆盖最旧 | 单元测试：填 4596 个域名后表未超容、旧条目被覆盖、近期条目可复用 |
+
+**Stage A 测试结果**（注入 vs 未注入）：
+
+```
+注入:   [udp] BLOCKED   [ipv6] BLOCKED   [dns] FAKE-IP   [dnsquery] FAKE-IP
+未注入: [udp] NO-REPLY  [ipv6] LEAKED    [dns] REAL-IP   [dnsquery] REAL-IP
+TCP 回归: 注入 testprog 拿到 PROCCAGE-UPSTREAM-MARKER，未注入拿到真实 example.com
+```
+
+### 两个必须记录的坑
+
+1. **`GetAddrInfoW` 内部会调用 `DnsQueryEx`。** 最初对 AAAA 直接返回 `DNS_INFO_NO_RECORDS`，导致整个解析失败（`lookup example.com: no such host`）。改为 DnsQuery 层不抑制 AAAA，IPv6 只靠 addrinfo 过滤 + connect 拒绝两层，回归通过。
+2. **Fake-IP 的字节序在两侧不一致。** C 侧 `htonl` 后存表，Go 侧按主机序算，结果 DNS 应答返回 `1.0.18.198`。统一为"表内网络字节序"，Go 侧分配用 `bits.ReverseBytes32`，应答用 `LittleEndian.PutUint32`。
+
+### 仍需处理
+
+1. **Fake-IP 映射表 LRU 语义是环形覆盖，不是真 LRU**：长时间运行下热点域名可能被冷域名挤掉，会重新分配新地址。功能正确（重新分配），但会消耗地址空间。
+2. **未处理纯 `netgo` 之外的边缘路径**：若应用自定义 DOS 解析器直发 UDP，仍依赖 `sendto` 阻断兜底。
 3. **未处理 Chromium 沙箱**：Electron/Chromium 的 Network Service 子进程可能拒绝未签名 DLL。PoC 只用纯 Go 程序验证。
-4. **未测 UDP/IPv6 阻断**：当前 DLL 只 hook 了 TCP 与 DNS 路径。
-5. **`CreateProcessW` 之外的子进程路径**（如 `CreateProcessAsUserW`、`ShellExecuteEx`）未覆盖。
+4. **`DnsQueryEx` 异步形式未改写**：异步回调后的记录本 hook 看不到；同步形式已覆盖。
+5. **`CreateProcessW` 之外的子进程路径**（`CreateProcessAsUserW`、`ShellExecuteEx`）未覆盖。
+6. **32 位子进程未支持**：已实现检测并拒绝启动（fail-closed），但没有 `hook32.dll`。
 
 ## 4. 建议的下一步
 

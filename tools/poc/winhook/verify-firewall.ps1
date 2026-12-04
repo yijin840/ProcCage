@@ -1,4 +1,4 @@
-# ProcCage inline-hook PoC: firewall coexistence + zero-direct-leak check.
+﻿# ProcCage inline-hook PoC: firewall coexistence + zero-direct-leak check.
 #
 # MUST BE RUN FROM AN ELEVATED POWERSHELL (Administrator). Writing Windows
 # Firewall rules requires elevation.
@@ -15,7 +15,7 @@
 # The real Clash, system proxy and TUN are never touched.
 
 $ErrorActionPreference = 'Stop'
-$bin = Split-Path -MyInvocation.MyCommand.Path
+$bin = Join-Path (Split-Path $MyInvocation.MyCommand.Path) "bin"
 $testprog = Join-Path $bin 'testprog.exe'
 $injector = Join-Path $bin 'injector.exe'
 $dll      = Join-Path $bin 'proccage_hook.dll'
@@ -115,3 +115,5 @@ try {
     Stop-Observed $upProc
     Write-Host 'Stopped relay and controlled upstream.'
 }
+
+
