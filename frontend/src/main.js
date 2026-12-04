@@ -1,0 +1,250 @@
+import './style.css';
+import {
+  GetState, Refresh, ToggleApp, AddApp, ScanPreview, RemoveApp,
+  SetConfig, RelockIP, OpenConfigDir, Quit, ConfigPath
+} from '../wailsjs/go/main/App';
+import { PickExe } from '../wailsjs/go/main/App';
+import { EventsOn } from '../wailsjs/runtime/runtime';
+
+const app = document.getElementById('app');
+let state = { mode: 'online', badge: '检测中', apps: [], clashPort: 7890 };
+let view = 'main';
+let addDraft = { exePath: '', name: '', scanDir: true, procs: [] };
+
+const ICONS = {
+  'antigravity': ['A', 'icon-ag'], 'chatgpt': ['C', 'icon-cg'],
+  'codex': ['X', 'icon-cx'], 'chrome': ['C', 'icon-ch']
+};
+function iconFor(name) {
+  const k = Object.keys(ICONS).find(k => name.toLowerCase().includes(k));
+  return k ? ICONS[k] : ['?', 'icon-default'];
+}
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function render() {
+  if (view === 'main') renderMain();
+  else if (view === 'add') renderAdd();
+  else if (view === 'settings') renderSettings();
+  bindEvents();
+}
+
+function renderMain() {
+  const mode = state.mode || 'online';
+  const cls = mode === 'online' ? '' : (mode === 'offline' ? 'off' : mode);
+  const dotCls = mode === 'online' ? '' : (mode === 'offline' ? 'off' : mode);
+  const badgeCls = mode === 'online' ? '' : (mode === 'offline' ? 'off' : mode);
+
+  const statusCard = mode === 'drift'
+    ? `<div class="status-card drift">
+         <div class="status-left">
+           <div class="main">出口已变更</div>
+           <div class="sub">${esc(state.clashText || 'Clash :7890')}</div>
+         </div>
+         <div class="status-right">
+           <div class="region warn">预期 ${esc(state.driftFrom)} → 当前 ${esc(state.driftTo)}</div>
+           <div class="status-actions">
+             <button class="btn-small primary" data-act="relock">重锁当前 IP</button>
+             <button class="btn-small danger" data-act="keepblock">保持熔断</button>
+           </div>
+         </div>
+       </div>`
+    : `<div class="status-card ${cls}">
+         <div class="status-left">
+           <div class="main ${mode === 'offline' ? 'err' : ''}">${esc(mode === 'offline' ? (state.clashOK ? '出口检测失败' : 'Clash 未运行') : (state.clashText || 'Clash :7890'))}</div>
+           <div class="sub">${mode === 'offline' ? (esc(state.clashText || ':7890 无响应')) : ''}</div>
+         </div>
+         <div class="status-right">
+           <div class="region">${esc(state.region || '未锁定')}${state.ipLocked ? ' · IP已锁' : ''}</div>
+           <div class="sub">系统代理: ${state.systemProxy ? '开' : '关'} · TUN: ${state.tun ? '开' : '关'}</div>
+         </div>
+       </div>`;
+
+  const appRows = (state.apps || []).map(a => {
+    const [letter, iconCls] = iconFor(a.name);
+    const blocked = (mode === 'drift' || (mode === 'offline' && state.killSwitch)) && a.enabled && state.engineAlive;
+    const swCls = blocked ? 'switch blocked' : (a.enabled ? 'switch on' : 'switch');
+    const stateText = blocked ? '已断网' : (a.enabled ? (state.engineAlive ? '' : '未验证') : '已关闭');
+    const stateCls = blocked ? 'app-state blocked' : 'app-state';
+    return `<div class="app-row">
+      <div class="app-icon ${iconCls}">${letter}</div>
+      <div class="app-name" title="${esc(a.exe_path)}">${esc(a.name)}</div><button class="remove-app" data-remove="${esc(a.name)}" title="移除应用">×</button>
+      <div class="${stateCls}">${stateText}</div>
+      <div class="${swCls}" data-app="${esc(a.name)}" data-enabled="${a.enabled}"></div>
+    </div>`;
+  }).join('');
+
+  app.innerHTML = `
+    <div class="view active">
+      <div class="header">
+        <div class="brand"><div class="dot ${dotCls}"></div>ProcCage</div>
+        <div class="badge ${badgeCls}">${esc(state.badge || '')}</div>
+      </div>
+      ${statusCard}
+      <div class="app-list">
+        ${appRows}
+        <div class="add-row" data-act="add">+ 添加应用</div>
+      </div>
+      <div class="footer">
+        <div class="footer-label">防直连死锁 (Kill Switch)</div>
+        <div class="footer-right">
+          <div class="switch ${state.killSwitch !== false ? 'on' : ''}" data-act="killswitch"></div>
+          <div class="gear" data-act="settings">⚙</div>
+        </div>
+      </div>
+      <div class="error-bar">${esc(state.lastError || '')}</div>
+    </div>`;
+}
+
+function renderAdd() {
+  const [letter, iconCls] = iconFor(addDraft.name || 'app');
+  const procList = addDraft.procs.map(p => `<div class="proc-item"><span class="check">✓</span>${esc(p)}</div>`).join('');
+  app.innerHTML = `
+    <div class="view active">
+      <div class="page-head"><span class="back" data-act="back">←</span>添加应用</div>
+      <div class="exe-card">
+        <div class="app-icon ${iconCls}">${letter}</div>
+        <div class="exe-info">
+          <div class="exe-name">${esc(addDraft.name || '未选择')}</div>
+          <div class="exe-path">${esc(addDraft.exePath || '')}</div>
+        </div>
+        <button class="btn-small" data-act="pick">重选</button>
+      </div>
+      <div class="field-card">
+        <div class="field-row">
+          <div class="field-label">自动扫描同目录子进程</div>
+          <div class="switch ${addDraft.scanDir ? 'on' : ''}" data-act="scan">
+            <span style="font-size:11px;position:absolute;right:44px;top:3px;color:#8b97a5">${addDraft.scanDir ? 'ON' : 'OFF'}</span>
+          </div>
+        </div>
+      </div>
+      <div class="proc-card">
+        <div class="proc-title">已识别 ${addDraft.procs.length} 个进程（将合并代理）</div>
+        ${procList}
+        <div class="proc-note">策略：TCP 走代理 · 禁 UDP 与 IPv6</div>
+      </div>
+      <div class="btn-row">
+        <button class="btn" data-act="back">取消</button>
+        <button class="btn primary" data-act="confirm-add">确认添加</button>
+      </div>
+    </div>`;
+}
+
+function renderSettings() {
+  const cfg = state.config || {};
+  app.innerHTML = `
+    <div class="view active">
+      <div class="page-head"><span class="back" data-act="back">←</span>设置<span class="version">v1.0</span></div>
+      <div class="field-card">
+        <div class="field-row">
+          <div class="field-label">Clash 本地端口</div>
+          <input class="field-input" id="portInput" value="${esc(state.clashPort || cfg.clash_port || 7890)}" inputmode="numeric"/>
+        </div>
+        <div class="field-row">
+          <div class="field-label">锁定出口 IP</div>
+          <div style="display:flex;gap:6px;align-items:center">
+            <span class="locked-value">${esc(state.region || '未锁定')}</span>
+            <button class="btn-small" data-act="relock">重锁</button>
+            <button class="btn-small" data-act="unlock">解锁</button>
+          </div>
+        </div>
+      </div>
+      <div class="field-card">
+        <div class="field-row">
+          <div class="field-label">禁止 UDP / QUIC</div>
+          <div class="switch ${state.blockUDP !== false ? 'on' : ''}" data-act="blockudp"></div>
+        </div>
+        <div class="field-row">
+          <div class="field-label">禁止 IPv6</div>
+          <div class="switch ${state.blockIPv6 !== false ? 'on' : ''}" data-act="blockipv6"></div>
+        </div>
+        <div class="field-row">
+          <div class="field-label">开机静默启动</div>
+          <div class="switch ${state.silentStart ? 'on' : ''}" data-act="silent"></div>
+        </div>
+      </div>
+      <div class="engine-card">
+        <div class="engine-row"><div class="dot ${state.engineAlive ? '' : 'off'}"></div>转发引擎 ${state.engineAlive ? 'ProxyBridge_CLI 运行中' : '未运行'}</div>
+        <div class="engine-link" data-act="opendir">打开配置目录</div>
+      </div>
+      <button class="btn quit" data-act="quit">退出 ProcCage</button>
+      <div class="error-bar">${esc(state.lastError || '')}</div>
+    </div>`;
+}
+
+function bindEvents() {
+  app.querySelectorAll('[data-remove]').forEach(el => el.addEventListener('click', async () => {
+    if (confirm(`移除 ${el.dataset.remove}？`)) { state = await RemoveApp(el.dataset.remove); render(); }
+  }));
+  app.querySelectorAll('[data-app]').forEach(el => {
+    el.addEventListener('click', async () => {
+      const name = el.dataset.app;
+      const enabled = el.dataset.enabled === 'true';
+      state = await ToggleApp(name, !enabled);
+      render();
+    });
+  });
+  app.querySelectorAll('[data-act]').forEach(el => {
+    el.addEventListener('click', async () => {
+      const act = el.dataset.act;
+      switch (act) {
+        case 'add': view = 'add'; addDraft = { exePath: '', name: '', scanDir: true, procs: [] }; render(); break;
+        case 'back': view = 'main'; render(); break;
+        case 'settings': view = 'settings'; render(); break;
+        case 'pick': pickExe(); break;
+        case 'scan':
+          addDraft.scanDir = !addDraft.scanDir;
+          if (addDraft.exePath) addDraft.procs = await ScanPreview(addDraft.exePath, addDraft.scanDir);
+          render(); break;
+        case 'confirm-add':
+          if (!addDraft.exePath) break;
+          state = await AddApp(addDraft.name, addDraft.exePath, addDraft.scanDir);
+          view = 'main'; render(); break;
+        case 'killswitch':
+          state = await SetConfig({ kill_switch: state.killSwitch === false }); render(); break;
+        case 'blockudp':
+          state = await SetConfig({ block_udp: state.blockUDP === false }); render(); break;
+        case 'blockipv6':
+          state = await SetConfig({ block_ipv6: state.blockIPv6 === false }); render(); break;
+        case 'silent':
+          state = await SetConfig({ silent_start: !state.silentStart }); render(); break;
+        case 'relock': state = await RelockIP(); render(); break;
+        case 'unlock': state = await SetConfig({ locked_ip: '', locked_region: '' }); render(); break;
+        case 'keepblock': state = await Refresh(); render(); break;
+        case 'opendir': await OpenConfigDir(); break;
+        case 'quit': await Quit(); break;
+      }
+    });
+  });
+  const portInput = document.getElementById('portInput');
+  if (portInput) {
+    portInput.addEventListener('change', async () => {
+      const v = parseInt(portInput.value, 10);
+      if (v > 0 && v < 65536) state = await SetConfig({ clash_port: v });
+      render();
+    });
+  }
+}
+
+async function pickExe() {
+  try {
+    const path = await PickExe();
+    if (!path) return;
+    addDraft.exePath = path;
+    addDraft.name = path.split(/[\\/]/).pop().replace(/\.exe$/i, '');
+    addDraft.procs = await ScanPreview(path, addDraft.scanDir);
+    render();
+  } catch (e) { state.lastError = String(e); render(); }
+}
+
+async function init() {
+  try {
+    state = await GetState();
+  } catch (e) {
+    state = { mode: 'online', apps: [], lastError: String(e) };
+  }
+  EventsOn('state', s => { state = s; if (document.activeElement?.id !== 'portInput') render(); });
+  render();
+}
+init();
