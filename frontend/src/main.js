@@ -1,7 +1,7 @@
 import './style.css';
 import mark from './assets/mark.svg';
 import {
-  GetState, Refresh, RefreshEgress, ToggleApp, AddApp, ScanPreview, RemoveApp,
+  GetState, Refresh, RefreshEgress, ListClashNodes, ToggleApp, AddApp, ScanPreview, RemoveApp,
   SetConfig, RelockIP, OpenConfigDir, Quit, ConfigPath
 } from '../wailsjs/go/main/App';
 import { PickExe } from '../wailsjs/go/main/App';
@@ -10,6 +10,8 @@ import { EventsOn, WindowHide, BrowserOpenURL } from '../wailsjs/runtime/runtime
 const app = document.getElementById('app');
 let state = { mode: 'online', badge: '检测中', apps: [], clashPort: 7890 };
 let view = 'main';
+let nodeCatalog = null;
+let nodeError = '';
 let addDraft = { exePath: '', name: '', scanDir: true, procs: [] };
 
 const ICONS = {
@@ -90,6 +92,7 @@ function renderMain() {
         <div class="egress-meta">${esc(state.egressError || (state.egressCheckedAt ? `${state.egressSource} · 更新于 ${state.egressCheckedAt}` : '通过 Clash 定时查询'))}</div>
       </div>
       ${state.systemProxy || state.tun ? '<div class="network-warning">请关闭系统代理和 TUN，以保持其他应用直连</div>' : ''}
+      <div class="network-warning">防泄漏尚未通过验收：引擎异常退出时，受管应用可能直连。独立节点切换尚未启用。</div>
       <div class="app-list">
         ${appRows || '<div class="empty-state">还没有添加应用<br><span>添加后可单独管理网络规则</span></div>'}
         <div class="add-row" data-act="add">+ 添加应用</div>
@@ -173,6 +176,10 @@ function renderSettings() {
           <div class="switch ${state.silentStart ? 'on' : ''}" data-act="silent"></div>
         </div>
       </div>
+      <div class="field-card nodes-card">
+        <div class="field-row"><div class="field-label">Clash 可用节点</div><button class="btn-small" data-act="list-nodes">读取节点</button></div>
+        ${nodeError ? `<div class="node-message">${esc(nodeError)}</div>` : nodeCatalog ? `<div class="node-message">已读取 ${nodeCatalog.length} 个节点 · 独立接入尚未启用</div><div class="node-list">${nodeCatalog.map(n => `<div title="${esc(n.type)}">${esc(n.name)}</div>`).join('')}</div>` : '<div class="node-message">仅从本机读取，不修改现有节点选择</div>'}
+      </div>
       <div class="engine-card">
         <div class="engine-row"><div class="dot ${state.engineAlive ? '' : 'off'}"></div>转发引擎 ${state.engineAlive ? 'ProxyBridge_CLI 运行中' : '未运行'}</div>
         <div class="engine-link" data-act="opendir">打开配置目录</div>
@@ -204,6 +211,7 @@ function bindEvents() {
         case 'engine-download': BrowserOpenURL('https://github.com/InterceptSuite/ProxyBridge/releases/tag/v4.3.0_Windows'); break;
         case 'back': view = 'main'; render(); break;
         case 'settings': view = 'settings'; render(); break;
+        case 'list-nodes': el.disabled = true; el.textContent = '读取中…'; try { nodeCatalog = await ListClashNodes(); nodeError = ''; } catch (e) { nodeCatalog = null; nodeError = String(e); } render(); break;
         case 'pick': pickExe(); break;
         case 'scan':
           addDraft.scanDir = !addDraft.scanDir;

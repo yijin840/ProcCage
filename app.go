@@ -17,6 +17,7 @@ import (
 	"ProcCage/internal/discovery"
 	"ProcCage/internal/engine"
 	"ProcCage/internal/fallback"
+	"ProcCage/internal/mihomo"
 	"ProcCage/internal/tray"
 	"ProcCage/internal/winexec"
 
@@ -72,6 +73,7 @@ type App struct {
 	driftLatched bool
 	stopCh       chan struct{}
 	winVisible   atomic.Bool
+	closing      atomic.Bool
 }
 
 func NewApp() *App {
@@ -283,6 +285,10 @@ func (a *App) watchEngine() {
 			return
 		case <-ch:
 			a.applyMu.Lock()
+			if a.closing.Load() {
+				a.applyMu.Unlock()
+				return
+			}
 			a.mu.Lock()
 			cfg := *a.cfg
 			cfg.Apps = append([]config.App(nil), a.cfg.Apps...)
@@ -297,7 +303,9 @@ func (a *App) watchEngine() {
 			a.mu.Lock()
 			a.state.EngineAlive = false
 			a.state.Badge = "引擎异常"
-			a.state.LastError = "转发引擎异常退出，请检查防火墙与引擎"
+			if a.state.LastError == "" {
+				a.state.LastError = "转发引擎异常退出，防直连状态未验证"
+			}
 			a.mu.Unlock()
 			a.applyMu.Unlock()
 			a.notifyFrontend()
@@ -334,7 +342,7 @@ func (a *App) refresh() {
 	if !alive {
 		if cfg.KillSwitch {
 			newMode = "offline"
-			badge = "已熔断"
+			badge = "代理离线"
 		} else {
 			newMode = "offline"
 			badge = "Clash 未运行"
@@ -407,6 +415,9 @@ func (a *App) notifyFrontend() {
 func (a *App) ApplyState(mode string) error {
 	a.applyMu.Lock()
 	defer a.applyMu.Unlock()
+	if a.closing.Load() {
+		return fmt.Errorf("程序正在退出")
+	}
 	a.mu.Lock()
 	cfgCopy := *a.cfg
 	cfgCopy.Apps = append([]config.App(nil), a.cfg.Apps...)
@@ -578,6 +589,20 @@ func (a *App) AddApp(name, exePath string, scanDir bool) ViewState {
 	return a.GetState()
 }
 
+// ListClashNodes reads node names from the local Clash Verge controller.
+// It does not select a node or alter the user's Clash configuration.
+func (a *App) ListClashNodes() ([]mihomo.Node, error) {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return nil, fmt.Errorf("无法找到 Clash 配置目录")
+	}
+	cfg, err := mihomo.LoadVergeConfig(filepath.Join(dir, "io.github.clash-verge-rev.clash-verge-rev"))
+	if err != nil {
+		return nil, err
+	}
+	return mihomo.ListNodes(cfg)
+}
+
 // PickExe 使用原生文件对话框，返回真实绝对路径。
 func (a *App) PickExe() (string, error) {
 	return runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{
@@ -705,9 +730,16 @@ func (a *App) OpenConfigDir() {
 
 // Quit 退出程序（先停引擎，再删应急规则）
 func (a *App) Quit() {
+	if !a.closing.CompareAndSwap(false, true) {
+		return
+	}
+	close(a.stopCh)
+	// Serialize shutdown with rule updates so an in-flight refresh cannot
+	// restart the engine after it has been stopped.
+	a.applyMu.Lock()
 	_ = a.engine.Stop()
 	_ = a.firewall.UnblockAll()
-	close(a.stopCh)
+	a.applyMu.Unlock()
 	if a.tray != nil {
 		a.tray.Stop()
 	}
