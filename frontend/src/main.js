@@ -5,7 +5,7 @@ import {
   SetConfig, RelockIP, OpenConfigDir, Quit, ConfigPath
 } from '../wailsjs/go/main/App';
 import { PickExe } from '../wailsjs/go/main/App';
-import { EventsOn, WindowHide, BrowserOpenURL } from '../wailsjs/runtime/runtime';
+import { EventsOn, WindowHide } from '../wailsjs/runtime/runtime';
 
 const app = document.getElementById('app');
 let state = { mode: 'online', badge: '检测中', apps: [], clashPort: 7890 };
@@ -39,42 +39,56 @@ function renderMain() {
   const dotCls = !state.engineAlive ? 'off' : (mode === 'online' ? 'checking' : (mode === 'offline' ? 'off' : mode));
   const badgeCls = !state.engineAlive ? 'off' : (mode === 'online' ? 'checking' : (mode === 'offline' ? 'off' : mode));
 
+  // The proxy/TUN hint and the "not yet accepted" notice used to be two full-width
+  // banners that pushed the app list off screen. They are now one dim line inside
+  // the status card, and the list keeps the vertical space.
+  const netHint = (state.systemProxy || state.tun)
+    ? `<span class="warn">请关闭 ${[state.systemProxy ? '系统代理' : '', state.tun ? 'TUN' : ''].filter(Boolean).join(' 和 ')}</span>`
+    : `系统代理 ${state.systemProxy ? '开' : '关'} · TUN ${state.tun ? '开' : '关'}`;
+  const verifyHint = state.engineAlive ? '保护已就绪' : '保护未就绪';
+  const statusNote = `<div class="status-note">${netHint}<span class="sep">·</span><span>${verifyHint}</span></div>`;
+
   const statusCard = mode === 'drift'
     ? `<div class="status-card drift">
-         <div class="status-left">
-           <div class="main">出口已变更</div>
-           <div class="sub">${esc(state.clashText || `Clash :${state.clashPort || 7890}`)}</div>
-         </div>
-         <div class="status-right">
-           <div class="region warn">预期 ${esc(state.driftFrom)} → 当前 ${esc(state.driftTo)}</div>
-           <div class="status-actions">
-             <button class="btn-small primary" data-act="relock">重锁当前 IP</button>
-             <button class="btn-small danger" data-act="keepblock">保持熔断</button>
+         <div class="status-top">
+           <div class="status-left">
+             <div class="main">出口已变更</div>
+             <div class="sub">${esc(state.clashText || `Clash :${state.clashPort || 7890}`)}</div>
+           </div>
+           <div class="status-right">
+             <div class="region warn">${esc(state.driftFrom)} → ${esc(state.driftTo)}</div>
            </div>
          </div>
+         <div class="status-actions">
+           <button class="btn-small primary" data-act="relock">重锁当前 IP</button>
+           <button class="btn-small danger" data-act="keepblock">保持阻断</button>
+         </div>
+         ${statusNote}
        </div>`
     : `<div class="status-card ${cls}">
-         <div class="status-left">
-           <div class="main ${mode === 'offline' ? 'err' : ''}">${esc(mode === 'offline' ? (state.clashOK ? '出口检测失败' : 'Clash 未运行') : (state.clashText || `Clash :${state.clashPort || 7890}`))}</div>
-           <div class="sub">${mode === 'offline' ? (esc(state.clashText || ':7890 无响应')) : ''}</div>
+         <div class="status-top">
+           <div class="status-left">
+             <div class="main ${mode === 'offline' ? 'err' : ''}">${esc(mode === 'offline' ? (state.clashOK ? '出口检测失败' : 'Clash 未运行') : (state.clashText || `Clash :${state.clashPort || 7890}`))}</div>
+           </div>
+           <div class="status-right">
+             <div class="region">${esc(state.region || '未锁定')}</div>
+           </div>
          </div>
-         <div class="status-right">
-           <div class="region">${esc(state.region || '未锁定')}${state.ipLocked ? ' · IP已锁' : ''}</div>
-           <div class="sub">系统代理: ${state.systemProxy ? '开' : '关'} · TUN: ${state.tun ? '开' : '关'}</div>
-         </div>
+         ${statusNote}
        </div>`;
 
   const appRows = (state.apps || []).map(a => {
     const [letter, iconCls] = iconFor(a.name);
     const blocked = (mode === 'drift' || (mode === 'offline' && state.killSwitch)) && a.enabled && state.engineAlive;
     const swCls = blocked ? 'switch blocked' : (a.enabled ? 'switch on' : 'switch');
-    const stateText = blocked ? '阻断中（未验证）' : (a.enabled ? (state.engineAlive ? '' : '未验证') : '已关闭');
-    const stateCls = blocked ? 'app-state blocked' : 'app-state';
+    const stateText = blocked ? '阻断中' : (a.enabled ? '' : '已关闭');
+    const stateCls = blocked ? 'app-state blocked' : (a.enabled ? 'app-state' : 'app-state off');
     return `<div class="app-row">
       <div class="app-icon ${iconCls}">${letter}</div>
-      <div class="app-name" title="${esc(a.exe_path)}">${esc(a.name)}</div><button class="remove-app" data-remove="${esc(a.name)}" title="移除应用">×</button>
-      <div class="${stateCls}">${stateText}</div>
-      <div class="${swCls}" data-app="${esc(a.name)}" data-enabled="${a.enabled}"></div>
+      <div class="app-name" title="${esc(a.exe_path)}">${esc(a.name)}</div>
+      ${stateText ? `<div class="${stateCls}">${stateText}</div>` : ''}
+      <div class="${swCls}" data-app="${esc(a.name)}" data-enabled="${a.enabled}" title="启用或停用该应用"></div>
+      <button class="remove-app" data-remove="${esc(a.name)}" title="移除应用" aria-label="移除 ${esc(a.name)}">×</button>
     </div>`;
   }).join('');
 
@@ -82,30 +96,31 @@ function renderMain() {
     <div class="view active">
       <div class="header">
         <div class="brand"><img class="brand-mark" src="${mark}" alt=""/><span>ProcCage</span><div class="dot ${dotCls}"></div></div>
-        <div class="header-actions"><div class="badge ${badgeCls}">${esc(state.engineAlive ? (state.badge || '检测中') : '引擎未运行')}</div><button class="window-close" data-act="hide" aria-label="关闭窗口并隐藏到托盘" title="关闭窗口，隐藏到托盘">×</button></div>
+        <div class="header-actions"><div class="badge ${badgeCls}">${esc(state.engineAlive ? (state.badge || '检测中') : '中继未就绪')}</div><button class="window-close" data-act="hide" aria-label="关闭窗口并隐藏到托盘" title="关闭窗口，隐藏到托盘">×</button></div>
       </div>
       ${statusCard}
       <div class="egress-card">
         <div class="egress-heading"><span class="egress-symbol">◈</span><span>代理出口</span><button class="refresh-egress" data-act="refresh-egress" aria-label="刷新出口信息" title="刷新出口信息">↻</button></div>
         <div class="egress-main">${esc(state.egressIP || '等待检测')}</div>
-        <div class="egress-detail">${esc([state.egressRegion, state.egressCity].filter(Boolean).join(' · ') || '地区未知')}<span> · </span>${esc(state.egressOrg || '运营商未知')}</div>
-        <div class="egress-meta">${esc(state.egressError || (state.egressCheckedAt ? `${state.egressSource} · 更新于 ${state.egressCheckedAt}` : '通过 Clash 定时查询'))}</div>
+        <div class="egress-detail" title="${esc(state.egressOrg || '')}">${esc([state.egressRegion, state.egressCity].filter(Boolean).join(' · ') || '地区未知')}${state.egressOrg ? `<span class="egress-org"> · ${esc(state.egressOrg)}</span>` : ''}</div>
+        <div class="egress-meta" title="${esc(state.egressError || '')}">${esc(state.egressError || (state.egressCheckedAt ? `${state.egressSource} · 更新于 ${state.egressCheckedAt}` : '通过 Clash 定时查询'))}</div>
       </div>
-      ${state.systemProxy || state.tun ? '<div class="network-warning">请关闭系统代理和 TUN，以保持其他应用直连</div>' : ''}
-      <div class="network-warning">防泄漏尚未通过验收：引擎异常退出时，受管应用可能直连。独立节点切换尚未启用。</div>
       <div class="app-list">
-        ${appRows || '<div class="empty-state">还没有添加应用<br><span>添加后可单独管理网络规则</span></div>'}
+        <div class="app-rows">
+          ${appRows || '<div class="empty-state">还没有添加应用<br><span>添加后可单独管理网络规则</span></div>'}
+        </div>
         <div class="add-row" data-act="add">+ 添加应用</div>
       </div>
       <div class="footer">
         <div class="footer-label">防直连保护</div>
-        <div class="footer-right">
-          <div class="switch ${state.killSwitch !== false ? 'on' : ''}" data-act="killswitch"></div>
+        <div class="switch ${state.killSwitch !== false ? 'on' : ''}" data-act="killswitch" title="上游不可用时阻断受管应用"></div>
+        <div class="footer-spacer"></div>
+        <div class="footer-actions">
           <button class="gear" data-act="settings" aria-label="设置" title="设置">⚙</button>
           <button class="exit-link" data-act="quit" title="彻底退出 ProcCage">退出</button>
         </div>
       </div>
-      ${state.lastError ? `<details class="error-bar"><summary>运行异常 · 点击查看详情</summary><div>${esc(state.lastError)}</div>${state.lastError.includes('未找到 ProxyBridge') ? '<button class="engine-download" data-act="engine-download">下载官方引擎</button>' : ''}</details>` : ''}
+      ${state.lastError ? `<details class="error-bar"><summary>运行异常 · 点击查看详情</summary><div>${esc(state.lastError)}</div></details>` : ''}
     </div>`;
 }
 
@@ -113,7 +128,7 @@ function renderAdd() {
   const [letter, iconCls] = iconFor(addDraft.name || 'app');
   const procList = addDraft.procs.map(p => `<div class="proc-item"><span class="check">✓</span>${esc(p)}</div>`).join('');
   app.innerHTML = `
-    <div class="view active">
+    <div class="view active scrollable">
       <div class="page-head"><button class="back" data-act="back" aria-label="返回">←</button>添加应用<button class="window-close page-close" data-act="hide" aria-label="关闭窗口并隐藏到托盘">×</button></div>
       <div class="exe-card">
         <div class="app-icon ${iconCls}">${letter}</div>
@@ -146,7 +161,7 @@ function renderAdd() {
 function renderSettings() {
   const cfg = state.config || {};
   app.innerHTML = `
-    <div class="view active">
+    <div class="view active scrollable">
       <div class="page-head"><button class="back" data-act="back" aria-label="返回">←</button>设置<span class="version">v1.0</span><button class="window-close" data-act="hide" aria-label="关闭窗口并隐藏到托盘">×</button></div>
       <div class="field-card">
         <div class="field-row">
@@ -181,11 +196,11 @@ function renderSettings() {
         ${nodeError ? `<div class="node-message">${esc(nodeError)}</div>` : nodeCatalog ? `<div class="node-message">已读取 ${nodeCatalog.length} 个节点 · 独立接入尚未启用</div><div class="node-list">${nodeCatalog.map(n => `<div title="${esc(n.type)}">${esc(n.name)}</div>`).join('')}</div>` : '<div class="node-message">仅从本机读取，不修改现有节点选择</div>'}
       </div>
       <div class="engine-card">
-        <div class="engine-row"><div class="dot ${state.engineAlive ? '' : 'off'}"></div>转发引擎 ${state.engineAlive ? 'ProxyBridge_CLI 运行中' : '未运行'}</div>
+        <div class="engine-row"><div class="dot ${state.engineAlive ? '' : 'off'}"></div>本地中继 ${state.engineAlive ? '运行中' : '未运行'}</div>
         <div class="engine-link" data-act="opendir">打开配置目录</div>
       </div>
       <button class="btn quit" data-act="quit">退出 ProcCage</button>
-      ${state.lastError ? `<details class="error-bar"><summary>运行异常 · 点击查看详情</summary><div>${esc(state.lastError)}</div>${state.lastError.includes('未找到 ProxyBridge') ? '<button class="engine-download" data-act="engine-download">下载官方引擎</button>' : ''}</details>` : ''}
+      ${state.lastError ? `<details class="error-bar"><summary>运行异常 · 点击查看详情</summary><div>${esc(state.lastError)}</div></details>` : ''}
     </div>`;
 }
 
@@ -208,7 +223,6 @@ function bindEvents() {
         case 'add': view = 'add'; addDraft = { exePath: '', name: '', scanDir: true, procs: [] }; render(); break;
         case 'hide': WindowHide(); break;
         case 'refresh-egress': el.disabled = true; el.textContent = '…'; state = await RefreshEgress(); render(); break;
-        case 'engine-download': BrowserOpenURL('https://github.com/InterceptSuite/ProxyBridge/releases/tag/v4.3.0_Windows'); break;
         case 'back': view = 'main'; render(); break;
         case 'settings': view = 'settings'; render(); break;
         case 'list-nodes': el.disabled = true; el.textContent = '读取中…'; try { nodeCatalog = await ListClashNodes(); nodeError = ''; } catch (e) { nodeCatalog = null; nodeError = String(e); } render(); break;

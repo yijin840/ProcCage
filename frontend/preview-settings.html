@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8"/>
+  <title>ProcCage 设置页预览</title>
+  <link rel="stylesheet" href="./src/style.css"/>
+  <style>
+    html, body { width: 320px; height: 500px; }
+    body { background: #14181e; }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <div class="view active scrollable">
+      <div class="page-head">
+        <button class="back">←</button>设置
+        <span class="version">v1.0</span>
+        <button class="window-close">×</button>
+      </div>
+
+      <div class="field-card">
+        <div class="field-row">
+          <div class="field-label">Clash 本地端口</div>
+          <input class="field-input" value="7897"/>
+        </div>
+        <div class="field-row">
+          <div class="field-label">锁定出口 IP</div>
+          <div style="display:flex;gap:6px;align-items:center">
+            <span class="locked-value">未锁定</span>
+            <button class="btn-small">重锁</button>
+            <button class="btn-small">解锁</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="field-card">
+        <div class="field-row">
+          <div class="field-label">禁止 UDP / QUIC</div>
+          <div class="switch on"></div>
+        </div>
+        <div class="field-row">
+          <div class="field-label">禁止 IPv6</div>
+          <div class="switch on"></div>
+        </div>
+        <div class="field-row">
+          <div class="field-label">开机静默启动</div>
+          <div class="switch"></div>
+        </div>
+      </div>
+
+      <div class="field-card nodes-card">
+        <div class="field-row">
+          <div class="field-label">Clash 可用节点</div>
+          <button class="btn-small">读取节点</button>
+        </div>
+        <div class="node-message">仅从本机读取，不修改现有节点选择</div>
+      </div>
+
+      <div class="engine-card">
+        <div class="engine-row"><div class="dot"></div>本地中继 运行中</div>
+        <div class="engine-link">打开配置目录</div>
+      </div>
+
+      <button class="btn quit">退出 ProcCage</button>
+    </div>
+  </div>
+</body>
+</html>

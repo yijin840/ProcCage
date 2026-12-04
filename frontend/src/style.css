@@ -1,5 +1,5 @@
 * { box-sizing: border-box; margin: 0; padding: 0; }
-html, body { width: 320px; height: 100%; overflow: hidden; }
+html, body { width: 100%; height: 100%; overflow: hidden; }
 body {
   font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
   background: #14181e;
@@ -8,9 +8,26 @@ body {
   user-select: none;
   -webkit-user-select: none;
 }
-#app { width: 320px; height: 100vh; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+/* Width follows the window. A fixed 320px plus padding and a scrollbar overflowed
+   the viewport and clipped the left edge of every card. */
+#app {
+  width: 100%; height: 100vh; padding: 12px;
+  display: flex; flex-direction: column; gap: 10px;
+  overflow: hidden;
+}
 
-.view { display: none; flex-direction: column; gap: 12px; height: 100%; }
+/* The view itself never scrolls; only designated inner regions do. */
+/* Slim scrollbar: the default Chromium bar is ~15px and squeezes card content
+   on a 320px window. Both the standard properties and the webkit pseudo
+   elements are set because WebView2 honours whichever it supports. */
+html { scrollbar-width: thin; scrollbar-color: #333c46 transparent; }
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: #333c46; border-radius: 3px; }
+::-webkit-scrollbar-thumb:hover { background: #43505d; }
+::-webkit-scrollbar-corner { background: transparent; }
+
+.view { display: none; flex-direction: column; gap: 10px; height: 100%; min-height: 0; overflow: hidden; }
 .view.active { display: flex; }
 
 .header { display: flex; align-items: center; justify-content: space-between; padding: 4px 2px; }
@@ -24,19 +41,29 @@ body {
 
 .status-card {
   background: #1e242c; border: 1px solid #2a313a; border-radius: 12px;
-  padding: 14px; display: flex; justify-content: space-between; align-items: flex-start;
+  padding: 12px 14px; flex: none;
 }
 .status-card.off { background: #2a1a1e; border-color: #5a2b32; }
 .status-card.drift { background: #2a2418; border-color: #5a4b2b; }
-.status-left { display: flex; flex-direction: column; gap: 5px; }
-.status-left .main { font-size: 15px; font-weight: 600; }
+.status-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+.status-left { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.status-left .main { font-size: 15px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .status-left .main.err { color: #ff6b6b; }
 .status-left .sub { font-size: 11px; color: #8b97a5; }
-.status-right { text-align: right; display: flex; flex-direction: column; gap: 5px; }
-.status-right .region { color: #b8c5d0; font-size: 12px; }
+.status-right { text-align: right; display: flex; flex-direction: column; gap: 4px; flex: none; }
+.status-right .region { color: #b8c5d0; font-size: 12px; white-space: nowrap; }
 .status-right .region.warn { color: #ff9f43; }
-.status-right .sub { font-size: 11px; color: #8b97a5; }
-.status-actions { display: flex; gap: 6px; margin-top: 4px; justify-content: flex-end; }
+.status-right .sub { font-size: 10px; color: #8b97a5; white-space: nowrap; }
+.status-actions { display: flex; gap: 6px; margin-top: 8px; justify-content: flex-end; }
+/* One dim line carries the network hint and the unverified notice, replacing the
+   two full-width warning banners that used to push the app list off screen. */
+.status-note {
+  margin-top: 7px; padding-top: 7px; border-top: 1px solid #2a313a;
+  font-size: 10px; color: #7b8794; line-height: 1.45;
+  display: flex; gap: 6px; align-items: baseline;
+}
+.status-note .warn { color: #d8a556; }
+.status-note .sep { color: #3d4650; }
 
 .btn-small {
   padding: 4px 9px; border-radius: 6px; border: 1px solid #3a4450;
@@ -46,19 +73,35 @@ body {
 .btn-small.primary { background: #2d6a4f; border-color: #2d6a4f; color: #fff; }
 .btn-small.danger { background: #5a2b32; border-color: #5a2b32; color: #ffb3b3; }
 
-.app-list { background: #1e242c; border: 1px solid #2a313a; border-radius: 12px; overflow: hidden; flex: 1; }
-.app-row { display: flex; align-items: center; gap: 10px; padding: 11px 13px; border-bottom: 1px solid #262e37; }
+/* The list is the only scrollable region on the main view. */
+.app-list {
+  background: #1e242c; border: 1px solid #2a313a; border-radius: 12px;
+  overflow: hidden; flex: 1 1 auto; min-height: 0;
+  display: flex; flex-direction: column;
+}
+.app-rows { overflow-y: auto; overflow-x: hidden; flex: 1 1 auto; min-height: 0; }
+.app-row { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-bottom: 1px solid #262e37; }
 .app-row:last-child { border-bottom: none; }
-.app-icon { width: 30px; height: 30px; border-radius: 7px; display: grid; place-items: center; font-size: 15px; font-weight: 700; flex: none; }
+.app-icon { width: 28px; height: 28px; border-radius: 7px; display: grid; place-items: center; font-size: 14px; font-weight: 700; flex: none; }
 .icon-ag { background: #1f2a4d; color: #8fa8ff; }
 .icon-cg { background: #1d3a35; color: #7fd4b0; }
 .icon-cx { background: #2a2a3a; color: #a9a9e8; }
 .icon-ch { background: #3a2d1a; color: #f0c060; }
 .icon-default { background: #2a323c; color: #9aa7b4; }
-.app-name { flex: 1; font-size: 13px; }
-.app-state { font-size: 11px; color: #8b97a5; margin-right: 2px; }
+.app-name { flex: 1 1 auto; min-width: 0; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.app-state { font-size: 10px; color: #8b97a5; white-space: nowrap; flex: none; }
 .app-state.blocked { color: #ff9f43; }
 .app-state.off { color: #ff6b6b; }
+
+/* Remove stays quiet until the row is hovered, so the switch reads as the
+   primary control. */
+.remove-app {
+  flex: none; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 5px;
+  background: transparent; color: #4d5763; font-size: 15px; line-height: 1;
+  cursor: pointer; opacity: 0; transition: opacity .12s, color .12s, background .12s;
+}
+.app-row:hover .remove-app { opacity: 1; }
+.remove-app:hover { color: #ff8f8f; background: #3a2a2e; }
 
 .switch { position: relative; width: 38px; height: 21px; border-radius: 12px; background: #3a434e; cursor: pointer; flex: none; transition: background .15s; }
 .switch.on { background: #2ecc71; }
@@ -67,14 +110,19 @@ body {
 .switch.on::after, .switch.blocked::after { transform: translateX(17px); }
 .switch.blocked::after { background: #fff3e0; }
 
-.add-row { text-align: center; padding: 11px; color: #7d8996; font-size: 12px; cursor: pointer; border-top: 1px solid #262e37; }
+.add-row { flex: none; text-align: center; padding: 9px; color: #7d8996; font-size: 12px; cursor: pointer; border-top: 1px solid #262e37; }
 .add-row:hover { background: #242c35; color: #aab6c2; }
 
-.footer { display: flex; align-items: center; justify-content: space-between; padding: 11px 13px; background: #1e242c; border: 1px solid #2a313a; border-radius: 12px; }
-.footer-label { font-size: 12px; color: #cbd5df; }
-.gear { cursor: pointer; color: #8b97a5; font-size: 17px; padding: 0 4px; }
+/* Footer: label on the left, then a gap, then the actions grouped on the right. */
+.footer {
+  flex: none; display: flex; align-items: center; gap: 10px;
+  padding: 9px 12px; background: #1e242c; border: 1px solid #2a313a; border-radius: 12px;
+}
+.footer-label { font-size: 12px; color: #cbd5df; flex: none; }
+.footer-spacer { flex: 1 1 auto; }
+.gear { border: 0; background: transparent; cursor: pointer; color: #8b97a5; font-size: 16px; line-height: 1; padding: 2px 4px; }
 .gear:hover { color: #fff; }
-.footer-right { display: flex; align-items: center; gap: 10px; }
+.footer-actions { display: flex; align-items: center; gap: 12px; flex: none; }
 
 .page-head { display: flex; align-items: center; gap: 10px; font-size: 16px; font-weight: 600; padding: 4px 2px; }
 .back { cursor: pointer; color: #9aa7b4; font-size: 18px; }
@@ -115,18 +163,12 @@ body {
 .error-bar { background: #4a2228; color: #ffb3b3; padding: 8px 11px; border-radius: 8px; font-size: 11px; }
 .error-bar:empty { display: none; }
 
-.remove-app { color:#82909d; background:none; border:0; cursor:pointer; font-size:17px; }
-.app-list { overflow-y:auto; }
-
-/* Keep window controls and the main actions visible even with long errors. */
+/* Keep window controls and the main actions visible; only inner regions scroll. */
 .header, .page-head { --wails-draggable: drag; flex: none; }
 .header-actions { display:flex; align-items:center; gap:8px; --wails-draggable: no-drag; }
 .window-close, .back { --wails-draggable: no-drag; display:grid; place-items:center; width:28px; height:28px; padding:0; border:0; border-radius:6px; background:transparent; color:#aab5c0; font-size:22px; line-height:1; cursor:pointer; }
 .window-close:hover, .back:hover { color:white; background:#3a4450; }
 .page-close { margin-left:auto; }
-.view { min-height:0; overflow-y:auto; overflow-x:hidden; }
-.view > * { flex-shrink:0; }
-.app-list, .proc-card { min-height:80px; flex:1 1 auto; }
 .empty-state { padding:30px 8px 20px; text-align:center; color:#a8b5c0; line-height:1.8; }
 .empty-state span { font-size:11px; color:#758491; }
 .add-row { color:#a8c9ba; }
@@ -135,33 +177,31 @@ body {
 .error-bar div { padding-top:5px; }
 .btn.quit { flex:0 0 auto; width:100%; }
 
-.gear { border:0; background:transparent; }
-.exit-link { border:0; background:transparent; color:#b3bec9; cursor:pointer; font-size:12px; padding:4px; }
+.exit-link { border:0; background:transparent; color:#b3bec9; cursor:pointer; font-size:12px; padding:4px 2px; --wails-draggable: no-drag; }
 .exit-link:hover { color:#ff9e9e; }
-.footer { padding-left:10px; padding-right:8px; }
-.footer-right { gap:5px; }
-.footer-label { font-size:11px; }
-
-.engine-download { margin-top:6px; background:transparent; color:#fff; border:1px solid #aa666a; border-radius:5px; padding:4px 8px; cursor:pointer; }
 
 .dot.checking { background:#e8af55; box-shadow:0 0 10px #e8af5588; }
 .badge.checking { background:#574427; color:#ffd58d; }
-.network-warning { padding:8px 11px; background:#342b1d; border:1px solid #624d2a; border-radius:8px; color:#efc77d; font-size:11px; line-height:1.4; }
-.footer-label span { color:#87939f; font-size:10px; margin-left:2px; }
-.app-name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.app-state { white-space:nowrap; font-size:10px; }
 
 .brand { gap:8px; }
 .brand-mark { width:30px; height:30px; display:block; }
 .brand .dot { width:7px; height:7px; margin-left:0; }
-.egress-card { padding:10px 12px; border:1px solid #2c3d3b; border-radius:10px; background:linear-gradient(125deg,#1c302d,#1d252b); overflow:hidden; }
+
+/* Settings and add screens may scroll as a whole; they have no fixed inner list. */
+.view.scrollable { overflow-y: auto; overflow-x: hidden; }
+.proc-card { min-height: 80px; }
+
+/* Egress: the operator string is clamped to one line so it cannot push the card
+   wider or crowd the refresh control. */
+.egress-card { padding:10px 12px; border:1px solid #2c3d3b; border-radius:10px; background:linear-gradient(125deg,#1c302d,#1d252b); overflow:hidden; flex:none; }
 .egress-heading { display:flex; align-items:center; gap:6px; color:#a8c3b7; font-size:11px; font-weight:600; letter-spacing:.03em; }
 .egress-symbol { color:#65dbab; font-size:15px; }
-.refresh-egress { margin-left:auto; border:0; background:transparent; color:#a8c3b7; font-size:19px; line-height:1; cursor:pointer; }
+.refresh-egress { margin-left:auto; border:0; background:transparent; color:#a8c3b7; font-size:18px; line-height:1; cursor:pointer; padding:0 2px; }
 .refresh-egress:hover { color:#fff; }
 .egress-main { margin-top:3px; font-size:16px; font-weight:600; letter-spacing:.02em; font-variant-numeric:tabular-nums; }
-.egress-detail { margin-top:3px; color:#bac8c2; font-size:11px; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
-.egress-meta { margin-top:5px; color:#778e86; font-size:10px; }
+.egress-detail { margin-top:3px; color:#bac8c2; font-size:11px; display:block; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; max-width:100%; }
+.egress-org { color:#9db3ab; }
+.egress-meta { margin-top:5px; color:#778e86; font-size:10px; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
 
 .nodes-card { gap:7px; }
 .node-message { color:#89999d; font-size:10px; line-height:1.4; }
