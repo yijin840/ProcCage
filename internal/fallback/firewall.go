@@ -1,9 +1,9 @@
 package fallback
 
 import (
+	"ProcCage/internal/winexec"
 	"crypto/sha256"
 	"fmt"
-	"os/exec"
 	"strings"
 	"sync"
 )
@@ -21,15 +21,15 @@ func (f *Firewall) Block(path string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if path == "" {
-		return fmt.Errorf("empty executable path")
+		return fmt.Errorf("应用程序路径为空")
 	}
 	name := ruleName(path)
 	// Deletion is safe only when the engine already protects this executable; do not delete existing blocks.
-	check := exec.Command("netsh", "advfirewall", "firewall", "show", "rule", "name="+name)
+	check := winexec.Command("netsh", "advfirewall", "firewall", "show", "rule", "name="+name)
 	if check.Run() == nil {
 		return nil
 	}
-	out, err := exec.Command("netsh", "advfirewall", "firewall", "add", "rule", "name="+name, "dir=out", "action=block", "program="+path, "enable=yes", "profile=any").CombinedOutput()
+	out, err := winexec.Command("netsh", "advfirewall", "firewall", "add", "rule", "name="+name, "dir=out", "action=block", "program="+path, "enable=yes", "profile=any").CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("防火墙阻断 %s 失败: %w: %s", path, err, strings.TrimSpace(string(out)))
 	}
@@ -45,7 +45,7 @@ func (f *Firewall) Retain(paths []string) error {
 		names = append(names, "'"+ruleName(path)+"'")
 	}
 	script := "$keep=@(" + strings.Join(names, ",") + "); Get-NetFirewallRule -DisplayName 'ProcCage-Emergency-*' -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -notin $keep } | Remove-NetFirewallRule -ErrorAction Stop"
-	out, err := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script).CombinedOutput()
+	out, err := winexec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("更新防火墙规则失败: %w: %s", err, strings.TrimSpace(string(out)))
 	}
@@ -56,7 +56,7 @@ func (f *Firewall) UnblockAll() error {
 	defer f.mu.Unlock()
 	// NetSecurity supports wildcard matching; netsh's delete rule name does not.
 	script := `Get-NetFirewallRule -DisplayName 'ProcCage-Emergency-*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction Stop`
-	out, err := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script).CombinedOutput()
+	out, err := winexec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script).CombinedOutput()
 	if err != nil && !strings.Contains(string(out), "No MSFT_NetFirewallRule") {
 		return fmt.Errorf("清理防火墙规则失败: %w: %s", err, strings.TrimSpace(string(out)))
 	}

@@ -45,11 +45,11 @@ func (m *Manager) Start(profilePath string) error {
 	defer m.mu.Unlock()
 
 	if m.cmd != nil && m.cmd.Process != nil {
-		return errors.New("engine already running")
+		return errors.New("转发引擎已在运行")
 	}
 	cli := m.cliPath()
 	if _, err := exec.LookPath(cli); err != nil {
-		return fmt.Errorf("ProxyBridge_CLI.exe not found in %s: %w", m.binDir, err)
+		return fmt.Errorf("未找到 ProxyBridge 引擎。请安装官方 Windows 版，然后重启 ProcCage。")
 	}
 
 	cmd := exec.Command(cli, "--profile", profilePath)

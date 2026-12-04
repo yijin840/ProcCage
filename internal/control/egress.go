@@ -2,8 +2,10 @@ package control
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -14,13 +16,19 @@ import (
 // EgressProbe 经 Clash SOCKS5 探测公网出口 IP 与地区。
 // 多个服务依次 fallback，避免单一服务挂掉导致误判漂移。
 type EgressInfo struct {
-	IP     string
-	Region string
+	IP       string
+	Region   string
+	City     string
+	Org      string
+	Timezone string
+	Source   string
 }
 
 var probeURLs = []string{
 	"https://ipinfo.io/json",
 	"https://1.1.1.1/cdn-cgi/trace",
+	"https://ifconfig.me/ip",
+	"https://icanhazip.com/",
 }
 
 func ProbeEgress(port int) (*EgressInfo, error) {
@@ -29,25 +37,31 @@ func ProbeEgress(port int) (*EgressInfo, error) {
 		return nil, err
 	}
 	tr := &http.Transport{
-		Dial:                dialer.Dial,
-		TLSHandshakeTimeout: 6 * time.Second,
+		Dial:                  dialer.Dial,
+		TLSHandshakeTimeout:   6 * time.Second,
 		ResponseHeaderTimeout: 6 * time.Second,
 	}
-	client := &http.Client{Transport: tr, Timeout: 9 * time.Second}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	if contextDialer, ok := dialer.(proxy.ContextDialer); ok {
+		tr.DialContext = contextDialer.DialContext
+		tr.Dial = nil
+	}
+	client := &http.Client{Transport: tr, Timeout: 5 * time.Second}
+	defer tr.CloseIdleConnections()
 
 	var lastErr error
 	for _, url := range probeURLs {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		req.Header.Set("User-Agent", "ProcCage/1.0")
 		resp, err := client.Do(req)
 		if err != nil {
+			cancel()
 			lastErr = err
 			continue
 		}
 		body, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
 		resp.Body.Close()
+		cancel()
 		if err != nil {
 			lastErr = err
 			continue
@@ -56,7 +70,7 @@ func ProbeEgress(port int) (*EgressInfo, error) {
 			lastErr = fmt.Errorf("%s: HTTP %d", url, resp.StatusCode)
 			continue
 		}
-		if info := parseProbe(url, string(body)); info != nil && info.IP != "" {
+		if info := parseProbe(url, string(body)); info != nil && net.ParseIP(info.IP) != nil {
 			return info, nil
 		}
 		lastErr = fmt.Errorf("%s: no ip in response", url)
@@ -69,13 +83,27 @@ func ProbeEgress(port int) (*EgressInfo, error) {
 
 func parseProbe(url, body string) *EgressInfo {
 	if strings.Contains(url, "ipinfo.io") {
-		// 用轻量解析，避免引入额外依赖；形如 "ip": "1.2.3.4", "country": "JP"
-		ip := extractJSONString(body, "ip")
-		country := extractJSONString(body, "country")
-		return &EgressInfo{IP: ip, Region: country}
+		var data struct {
+			IP       string `json:"ip"`
+			Country  string `json:"country"`
+			City     string `json:"city"`
+			Org      string `json:"org"`
+			Timezone string `json:"timezone"`
+		}
+		if json.Unmarshal([]byte(body), &data) != nil {
+			return nil
+		}
+		return &EgressInfo{IP: data.IP, Region: data.Country, City: data.City, Org: data.Org, Timezone: data.Timezone, Source: "IPinfo"}
+	}
+	if strings.Contains(url, "ifconfig.me") || strings.Contains(url, "icanhazip.com") {
+		source := "ifconfig.me"
+		if strings.Contains(url, "icanhazip.com") {
+			source = "icanhazip.com"
+		}
+		return &EgressInfo{IP: strings.TrimSpace(body), Source: source}
 	}
 	// 1.1.1.1/cdn-cgi/trace: ip=1.2.3.4\nloc=JP\n
-	var info EgressInfo
+	info := EgressInfo{Source: "Cloudflare"}
 	for _, line := range strings.Split(body, "\n") {
 		line = strings.TrimSpace(line)
 		switch {
@@ -86,25 +114,4 @@ func parseProbe(url, body string) *EgressInfo {
 		}
 	}
 	return &info
-}
-
-func extractJSONString(body, key string) string {
-	needle := `"` + key + `"`
-	idx := strings.Index(body, needle)
-	if idx < 0 {
-		return ""
-	}
-	idx += len(needle)
-	for idx < len(body) && (body[idx] == ' ' || body[idx] == ':') {
-		idx++
-	}
-	if idx >= len(body) || body[idx] != '"' {
-		return ""
-	}
-	idx++
-	end := strings.IndexByte(body[idx:], '"')
-	if end < 0 {
-		return ""
-	}
-	return body[idx : idx+end]
 }

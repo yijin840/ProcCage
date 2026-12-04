@@ -1,10 +1,11 @@
 import './style.css';
+import mark from './assets/mark.svg';
 import {
-  GetState, Refresh, ToggleApp, AddApp, ScanPreview, RemoveApp,
+  GetState, Refresh, RefreshEgress, ToggleApp, AddApp, ScanPreview, RemoveApp,
   SetConfig, RelockIP, OpenConfigDir, Quit, ConfigPath
 } from '../wailsjs/go/main/App';
 import { PickExe } from '../wailsjs/go/main/App';
-import { EventsOn, WindowHide } from '../wailsjs/runtime/runtime';
+import { EventsOn, WindowHide, BrowserOpenURL } from '../wailsjs/runtime/runtime';
 
 const app = document.getElementById('app');
 let state = { mode: 'online', badge: '检测中', apps: [], clashPort: 7890 };
@@ -33,14 +34,14 @@ function render() {
 function renderMain() {
   const mode = state.mode || 'online';
   const cls = mode === 'online' ? '' : (mode === 'offline' ? 'off' : mode);
-  const dotCls = !state.engineAlive ? 'off' : (mode === 'online' ? '' : (mode === 'offline' ? 'off' : mode));
-  const badgeCls = !state.engineAlive ? 'off' : (mode === 'online' ? '' : (mode === 'offline' ? 'off' : mode));
+  const dotCls = !state.engineAlive ? 'off' : (mode === 'online' ? 'checking' : (mode === 'offline' ? 'off' : mode));
+  const badgeCls = !state.engineAlive ? 'off' : (mode === 'online' ? 'checking' : (mode === 'offline' ? 'off' : mode));
 
   const statusCard = mode === 'drift'
     ? `<div class="status-card drift">
          <div class="status-left">
            <div class="main">出口已变更</div>
-           <div class="sub">${esc(state.clashText || 'Clash :7890')}</div>
+           <div class="sub">${esc(state.clashText || `Clash :${state.clashPort || 7890}`)}</div>
          </div>
          <div class="status-right">
            <div class="region warn">预期 ${esc(state.driftFrom)} → 当前 ${esc(state.driftTo)}</div>
@@ -52,7 +53,7 @@ function renderMain() {
        </div>`
     : `<div class="status-card ${cls}">
          <div class="status-left">
-           <div class="main ${mode === 'offline' ? 'err' : ''}">${esc(mode === 'offline' ? (state.clashOK ? '出口检测失败' : 'Clash 未运行') : (state.clashText || 'Clash :7890'))}</div>
+           <div class="main ${mode === 'offline' ? 'err' : ''}">${esc(mode === 'offline' ? (state.clashOK ? '出口检测失败' : 'Clash 未运行') : (state.clashText || `Clash :${state.clashPort || 7890}`))}</div>
            <div class="sub">${mode === 'offline' ? (esc(state.clashText || ':7890 无响应')) : ''}</div>
          </div>
          <div class="status-right">
@@ -78,23 +79,30 @@ function renderMain() {
   app.innerHTML = `
     <div class="view active">
       <div class="header">
-        <div class="brand"><div class="dot ${dotCls}"></div>ProcCage</div>
+        <div class="brand"><img class="brand-mark" src="${mark}" alt=""/><span>ProcCage</span><div class="dot ${dotCls}"></div></div>
         <div class="header-actions"><div class="badge ${badgeCls}">${esc(state.engineAlive ? (state.badge || '检测中') : '引擎未运行')}</div><button class="window-close" data-act="hide" aria-label="关闭窗口并隐藏到托盘" title="关闭窗口，隐藏到托盘">×</button></div>
       </div>
       ${statusCard}
+      <div class="egress-card">
+        <div class="egress-heading"><span class="egress-symbol">◈</span><span>代理出口</span><button class="refresh-egress" data-act="refresh-egress" aria-label="刷新出口信息" title="刷新出口信息">↻</button></div>
+        <div class="egress-main">${esc(state.egressIP || '等待检测')}</div>
+        <div class="egress-detail">${esc([state.egressRegion, state.egressCity].filter(Boolean).join(' · ') || '地区未知')}<span> · </span>${esc(state.egressOrg || '运营商未知')}</div>
+        <div class="egress-meta">${esc(state.egressError || (state.egressCheckedAt ? `${state.egressSource} · 更新于 ${state.egressCheckedAt}` : '通过 Clash 定时查询'))}</div>
+      </div>
+      ${state.systemProxy || state.tun ? '<div class="network-warning">请关闭系统代理和 TUN，以保持其他应用直连</div>' : ''}
       <div class="app-list">
         ${appRows || '<div class="empty-state">还没有添加应用<br><span>添加后可单独管理网络规则</span></div>'}
         <div class="add-row" data-act="add">+ 添加应用</div>
       </div>
       <div class="footer">
-        <div class="footer-label">防直连死锁 (Kill Switch)</div>
+        <div class="footer-label">防直连保护</div>
         <div class="footer-right">
           <div class="switch ${state.killSwitch !== false ? 'on' : ''}" data-act="killswitch"></div>
           <button class="gear" data-act="settings" aria-label="设置" title="设置">⚙</button>
           <button class="exit-link" data-act="quit" title="彻底退出 ProcCage">退出</button>
         </div>
       </div>
-      ${state.lastError ? `<details class="error-bar"><summary>运行异常 · 点击查看详情</summary><div>${esc(state.lastError)}</div></details>` : ''}
+      ${state.lastError ? `<details class="error-bar"><summary>运行异常 · 点击查看详情</summary><div>${esc(state.lastError)}</div>${state.lastError.includes('未找到 ProxyBridge') ? '<button class="engine-download" data-act="engine-download">下载官方引擎</button>' : ''}</details>` : ''}
     </div>`;
 }
 
@@ -116,14 +124,14 @@ function renderAdd() {
         <div class="field-row">
           <div class="field-label">自动扫描同目录子进程</div>
           <div class="switch ${addDraft.scanDir ? 'on' : ''}" data-act="scan">
-            <span style="font-size:11px;position:absolute;right:44px;top:3px;color:#8b97a5">${addDraft.scanDir ? 'ON' : 'OFF'}</span>
+            <span style="font-size:11px;position:absolute;right:44px;top:3px;color:#8b97a5">${addDraft.scanDir ? '开' : '关'}</span>
           </div>
         </div>
       </div>
       <div class="proc-card">
         <div class="proc-title">已识别 ${addDraft.procs.length} 个进程（将合并代理）</div>
         ${procList}
-        <div class="proc-note">策略：TCP 走代理 · 禁 UDP 与 IPv6</div>
+        <div class="proc-note">按目录发现程序，并非完整子进程追踪</div>
       </div>
       <div class="btn-row">
         <button class="btn" data-act="back">取消</button>
@@ -170,13 +178,13 @@ function renderSettings() {
         <div class="engine-link" data-act="opendir">打开配置目录</div>
       </div>
       <button class="btn quit" data-act="quit">退出 ProcCage</button>
-      ${state.lastError ? `<details class="error-bar"><summary>运行异常 · 点击查看详情</summary><div>${esc(state.lastError)}</div></details>` : ''}
+      ${state.lastError ? `<details class="error-bar"><summary>运行异常 · 点击查看详情</summary><div>${esc(state.lastError)}</div>${state.lastError.includes('未找到 ProxyBridge') ? '<button class="engine-download" data-act="engine-download">下载官方引擎</button>' : ''}</details>` : ''}
     </div>`;
 }
 
 function bindEvents() {
   app.querySelectorAll('[data-remove]').forEach(el => el.addEventListener('click', async () => {
-    if (confirm(`移除 ${el.dataset.remove}？`)) { state = await RemoveApp(el.dataset.remove); render(); }
+    state = await RemoveApp(el.dataset.remove); render();
   }));
   app.querySelectorAll('[data-app]').forEach(el => {
     el.addEventListener('click', async () => {
@@ -192,6 +200,8 @@ function bindEvents() {
       switch (act) {
         case 'add': view = 'add'; addDraft = { exePath: '', name: '', scanDir: true, procs: [] }; render(); break;
         case 'hide': WindowHide(); break;
+        case 'refresh-egress': el.disabled = true; el.textContent = '…'; state = await RefreshEgress(); render(); break;
+        case 'engine-download': BrowserOpenURL('https://github.com/InterceptSuite/ProxyBridge/releases/tag/v4.3.0_Windows'); break;
         case 'back': view = 'main'; render(); break;
         case 'settings': view = 'settings'; render(); break;
         case 'pick': pickExe(); break;
