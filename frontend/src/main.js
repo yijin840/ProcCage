@@ -4,7 +4,7 @@ import {
   SetConfig, RelockIP, OpenConfigDir, Quit, ConfigPath
 } from '../wailsjs/go/main/App';
 import { PickExe } from '../wailsjs/go/main/App';
-import { EventsOn } from '../wailsjs/runtime/runtime';
+import { EventsOn, WindowHide } from '../wailsjs/runtime/runtime';
 
 const app = document.getElementById('app');
 let state = { mode: 'online', badge: '检测中', apps: [], clashPort: 7890 };
@@ -33,8 +33,8 @@ function render() {
 function renderMain() {
   const mode = state.mode || 'online';
   const cls = mode === 'online' ? '' : (mode === 'offline' ? 'off' : mode);
-  const dotCls = mode === 'online' ? '' : (mode === 'offline' ? 'off' : mode);
-  const badgeCls = mode === 'online' ? '' : (mode === 'offline' ? 'off' : mode);
+  const dotCls = !state.engineAlive ? 'off' : (mode === 'online' ? '' : (mode === 'offline' ? 'off' : mode));
+  const badgeCls = !state.engineAlive ? 'off' : (mode === 'online' ? '' : (mode === 'offline' ? 'off' : mode));
 
   const statusCard = mode === 'drift'
     ? `<div class="status-card drift">
@@ -65,7 +65,7 @@ function renderMain() {
     const [letter, iconCls] = iconFor(a.name);
     const blocked = (mode === 'drift' || (mode === 'offline' && state.killSwitch)) && a.enabled && state.engineAlive;
     const swCls = blocked ? 'switch blocked' : (a.enabled ? 'switch on' : 'switch');
-    const stateText = blocked ? '已断网' : (a.enabled ? (state.engineAlive ? '' : '未验证') : '已关闭');
+    const stateText = blocked ? '阻断中（未验证）' : (a.enabled ? (state.engineAlive ? '' : '未验证') : '已关闭');
     const stateCls = blocked ? 'app-state blocked' : 'app-state';
     return `<div class="app-row">
       <div class="app-icon ${iconCls}">${letter}</div>
@@ -79,21 +79,22 @@ function renderMain() {
     <div class="view active">
       <div class="header">
         <div class="brand"><div class="dot ${dotCls}"></div>ProcCage</div>
-        <div class="badge ${badgeCls}">${esc(state.badge || '')}</div>
+        <div class="header-actions"><div class="badge ${badgeCls}">${esc(state.engineAlive ? (state.badge || '检测中') : '引擎未运行')}</div><button class="window-close" data-act="hide" aria-label="关闭窗口并隐藏到托盘" title="关闭窗口，隐藏到托盘">×</button></div>
       </div>
       ${statusCard}
       <div class="app-list">
-        ${appRows}
+        ${appRows || '<div class="empty-state">还没有添加应用<br><span>添加后可单独管理网络规则</span></div>'}
         <div class="add-row" data-act="add">+ 添加应用</div>
       </div>
       <div class="footer">
         <div class="footer-label">防直连死锁 (Kill Switch)</div>
         <div class="footer-right">
           <div class="switch ${state.killSwitch !== false ? 'on' : ''}" data-act="killswitch"></div>
-          <div class="gear" data-act="settings">⚙</div>
+          <button class="gear" data-act="settings" aria-label="设置" title="设置">⚙</button>
+          <button class="exit-link" data-act="quit" title="彻底退出 ProcCage">退出</button>
         </div>
       </div>
-      <div class="error-bar">${esc(state.lastError || '')}</div>
+      ${state.lastError ? `<details class="error-bar"><summary>运行异常 · 点击查看详情</summary><div>${esc(state.lastError)}</div></details>` : ''}
     </div>`;
 }
 
@@ -102,14 +103,14 @@ function renderAdd() {
   const procList = addDraft.procs.map(p => `<div class="proc-item"><span class="check">✓</span>${esc(p)}</div>`).join('');
   app.innerHTML = `
     <div class="view active">
-      <div class="page-head"><span class="back" data-act="back">←</span>添加应用</div>
+      <div class="page-head"><button class="back" data-act="back" aria-label="返回">←</button>添加应用<button class="window-close page-close" data-act="hide" aria-label="关闭窗口并隐藏到托盘">×</button></div>
       <div class="exe-card">
         <div class="app-icon ${iconCls}">${letter}</div>
         <div class="exe-info">
           <div class="exe-name">${esc(addDraft.name || '未选择')}</div>
           <div class="exe-path">${esc(addDraft.exePath || '')}</div>
         </div>
-        <button class="btn-small" data-act="pick">重选</button>
+        <button class="btn-small" data-act="pick">${addDraft.exePath ? '重选' : '选择'}</button>
       </div>
       <div class="field-card">
         <div class="field-row">
@@ -135,7 +136,7 @@ function renderSettings() {
   const cfg = state.config || {};
   app.innerHTML = `
     <div class="view active">
-      <div class="page-head"><span class="back" data-act="back">←</span>设置<span class="version">v1.0</span></div>
+      <div class="page-head"><button class="back" data-act="back" aria-label="返回">←</button>设置<span class="version">v1.0</span><button class="window-close" data-act="hide" aria-label="关闭窗口并隐藏到托盘">×</button></div>
       <div class="field-card">
         <div class="field-row">
           <div class="field-label">Clash 本地端口</div>
@@ -169,7 +170,7 @@ function renderSettings() {
         <div class="engine-link" data-act="opendir">打开配置目录</div>
       </div>
       <button class="btn quit" data-act="quit">退出 ProcCage</button>
-      <div class="error-bar">${esc(state.lastError || '')}</div>
+      ${state.lastError ? `<details class="error-bar"><summary>运行异常 · 点击查看详情</summary><div>${esc(state.lastError)}</div></details>` : ''}
     </div>`;
 }
 
@@ -190,6 +191,7 @@ function bindEvents() {
       const act = el.dataset.act;
       switch (act) {
         case 'add': view = 'add'; addDraft = { exePath: '', name: '', scanDir: true, procs: [] }; render(); break;
+        case 'hide': WindowHide(); break;
         case 'back': view = 'main'; render(); break;
         case 'settings': view = 'settings'; render(); break;
         case 'pick': pickExe(); break;
