@@ -155,7 +155,19 @@ func (a *App) startup(ctx context.Context) {
 	go a.watchEngine()
 
 	// 启动时先检测上游，再决定规则。
-	go func() { _ = a.ApplyState("offline"); a.refresh() }()
+	// 注意：不能无条件先套用 offline 阻断。启动瞬间的上游探测可能因 Clash 尚未
+	// 就绪而失败，那会在随后数秒内阻断受管应用的正常流量；应先探测再决定模式。
+	go func() {
+		mode := "offline"
+		a.mu.Lock()
+		port := a.cfg.ClashPort
+		a.mu.Unlock()
+		if ok, _ := control.ClashAlive(port); ok {
+			mode = "online"
+		}
+		_ = a.ApplyState(mode)
+		a.refresh()
+	}()
 }
 
 func (a *App) toggleWindow() {
@@ -284,15 +296,18 @@ func (a *App) watchEngine() {
 		case <-a.stopCh:
 			return
 		case <-ch:
-			a.applyMu.Lock()
 			if a.closing.Load() {
-				a.applyMu.Unlock()
 				return
 			}
 			a.mu.Lock()
 			cfg := *a.cfg
 			cfg.Apps = append([]config.App(nil), a.cfg.Apps...)
 			a.mu.Unlock()
+
+			// Block first, before waiting on applyMu: an in-flight ApplyState can
+			// hold the lock for the whole engine restart (stop 3s + 300ms gap +
+			// start + 800ms settle), and that delay is the leak window. The block
+			// call is idempotent, so racing with ApplyState is safe.
 			if cfg.KillSwitch {
 				for _, path := range managedPaths(&cfg) {
 					if err := a.firewall.Block(path); err != nil {
@@ -300,6 +315,8 @@ func (a *App) watchEngine() {
 					}
 				}
 			}
+
+			a.applyMu.Lock()
 			a.mu.Lock()
 			a.state.EngineAlive = false
 			a.state.Badge = "引擎异常"
@@ -337,22 +354,12 @@ func (a *App) refresh() {
 	systemProxy := control.SystemProxyOn()
 	tun := control.TunOn()
 
-	newMode := "online"
-	badge := "规则未验证"
-	if !alive {
-		if cfg.KillSwitch {
-			newMode = "offline"
-			badge = "代理离线"
-		} else {
-			newMode = "offline"
-			badge = "Clash 未运行"
-		}
-	} else if cfg.LockedIP != "" && egress == nil {
-		newMode = "offline"
-		badge = "出口检测失败"
-	} else if cfg.LockedIP != "" && egress != nil && (egress.IP != cfg.LockedIP || driftLatched) {
-		newMode = "drift"
-		badge = "IP 漂移"
+	egressIP := ""
+	if egress != nil {
+		egressIP = egress.IP
+	}
+	newMode, badge, latch := decideMode(alive, cfg.KillSwitch, cfg.LockedIP, egressIP, driftLatched)
+	if latch {
 		a.mu.Lock()
 		a.driftLatched = true
 		a.mu.Unlock()
@@ -423,8 +430,14 @@ func (a *App) ApplyState(mode string) error {
 	cfgCopy.Apps = append([]config.App(nil), a.cfg.Apps...)
 	cfg := &cfgCopy
 	a.mu.Unlock()
-	// Windows Firewall blocks remain in force through the engine restart.
-	if cfg.KillSwitch || mode == "drift" {
+	// Windows Firewall blocks are only valid while the engine cannot forward:
+	// an outbound block sits at the WFP ALE_AUTH_CONNECT layer, which is evaluated
+	// before ProxyBridge's WinDivert packet layer, so a block that stays in force
+	// during normal operation also stops legitimate proxied traffic (observed in
+	// docs/TEST_RESULTS.md). Online mode therefore never writes a block; it only
+	// removes blocks left by a previous offline/drift state.
+	blocked := blockedMode(mode, cfg.KillSwitch)
+	if blocked {
 		for _, path := range managedPaths(cfg) {
 			if err := a.firewall.Block(path); err != nil {
 				a.setError(err.Error())
@@ -432,12 +445,9 @@ func (a *App) ApplyState(mode string) error {
 			}
 		}
 	}
-	if cfg == nil {
-		return fmt.Errorf("配置尚未加载")
-	}
 
 	engineMode := engine.ModeOnline
-	if (mode == "offline" && cfg.KillSwitch) || mode == "drift" {
+	if blocked {
 		engineMode = engine.ModeBlocked
 	}
 	if _, err := a.engine.RenderAndApply(cfg, engineMode); err != nil {
@@ -453,13 +463,12 @@ func (a *App) ApplyState(mode string) error {
 		a.setError(err.Error())
 		return err
 	}
-	if mode == "offline" && cfg.KillSwitch || mode == "drift" {
+	if blocked {
 		if err := a.firewall.Retain(managedPaths(cfg)); err != nil {
 			a.setError(err.Error())
 			return err
 		}
-	}
-	if mode == "online" || (mode == "offline" && !cfg.KillSwitch) {
+	} else {
 		// Never remove the emergency block based on a stale successful probe.
 		a.mu.Lock()
 		currentPort, currentKill := a.cfg.ClashPort, a.cfg.KillSwitch
@@ -481,6 +490,37 @@ func (a *App) ApplyState(mode string) error {
 	a.state.LastError = ""
 	a.mu.Unlock()
 	return nil
+}
+
+// decideMode maps observed network facts to a display mode. It is pure so the
+// state machine can be unit tested without a live Clash or engine.
+// It returns the mode, the badge text, and whether drift should be latched.
+func decideMode(alive, killSwitch bool, lockedIP, egressIP string, driftLatched bool) (mode, badge string, latch bool) {
+	if !alive {
+		if killSwitch {
+			return "offline", "代理离线", false
+		}
+		return "offline", "Clash 未运行", false
+	}
+	if lockedIP == "" {
+		return "online", "规则未验证", false
+	}
+	if egressIP == "" {
+		// A failed probe must not be read as "still matching the lock".
+		return "offline", "出口检测失败", false
+	}
+	if egressIP != lockedIP || driftLatched {
+		return "drift", "IP 漂移", true
+	}
+	return "online", "规则未验证", false
+}
+
+// blockedMode reports whether the firewall emergency block should be in force.
+// Online never blocks: an outbound block is evaluated at the WFP
+// ALE_AUTH_CONNECT layer, ahead of ProxyBridge's WinDivert packet layer, so a
+// block kept during normal operation also stops legitimate proxied traffic.
+func blockedMode(mode string, killSwitch bool) bool {
+	return (mode == "offline" && killSwitch) || mode == "drift"
 }
 
 // managedPaths maps the scanned process names back to actual files for firewall rules.

@@ -1,16 +1,16 @@
 export namespace config {
-
+	
 	export class App {
 	    name: string;
 	    exe_path: string;
 	    enabled: boolean;
 	    scan_dir: boolean;
 	    processes: string[];
-
+	
 	    static createFrom(source: any = {}) {
 	        return new App(source);
 	    }
-
+	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.name = source["name"];
@@ -24,7 +24,7 @@ export namespace config {
 }
 
 export namespace main {
-
+	
 	export class ViewState {
 	    mode: string;
 	    badge: string;
@@ -52,11 +52,11 @@ export namespace main {
 	    egressSource: string;
 	    egressCheckedAt: string;
 	    egressError: string;
-
+	
 	    static createFrom(source: any = {}) {
 	        return new ViewState(source);
 	    }
-
+	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.mode = source["mode"];
@@ -86,7 +86,7 @@ export namespace main {
 	        this.egressCheckedAt = source["egressCheckedAt"];
 	        this.egressError = source["egressError"];
 	    }
-
+	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {
 		    if (!a) {
 		        return a;
@@ -109,15 +109,15 @@ export namespace main {
 }
 
 export namespace mihomo {
-
+	
 	export class Node {
 	    name: string;
 	    type: string;
-
+	
 	    static createFrom(source: any = {}) {
 	        return new Node(source);
 	    }
-
+	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.name = source["name"];
@@ -126,3 +126,4 @@ export namespace mihomo {
 	}
 
 }
+
