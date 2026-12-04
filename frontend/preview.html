@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8"/>
+  <title>ProcCage 布局预览</title>
+  <link rel="stylesheet" href="./src/style.css"/>
+  <style>
+    /* Preview harness only: emulate the 320x500 frameless window. */
+    html, body { width: 320px; height: 500px; }
+    body { background: #14181e; }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <div class="view active">
+      <div class="header">
+        <div class="brand">
+          <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
+            <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0" stop-color="#57e39b"/><stop offset="1" stop-color="#1f9b6a"/>
+            </linearGradient></defs>
+            <path d="M16 2 5 7v9c0 7 5 12 11 14 6-2 11-7 11-14V7z" fill="url(#g)" opacity=".18"/>
+            <path d="M16 2 5 7v9c0 7 5 12 11 14 6-2 11-7 11-14V7z" fill="none" stroke="url(#g)" stroke-width="2"/>
+            <path d="M11 16.5l3.5 3.5L21 13" fill="none" stroke="#57e39b" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span>ProcCage</span><div class="dot checking"></div>
+        </div>
+        <div class="header-actions">
+          <div class="badge checking">规则未验证</div>
+          <button class="window-close">×</button>
+        </div>
+      </div>
+
+      <div class="status-card">
+        <div class="status-top">
+          <div class="status-left">
+            <div class="main">Clash :7897</div>
+          </div>
+          <div class="status-right">
+            <div class="region">未锁定</div>
+          </div>
+        </div>
+        <div class="status-note">
+          <span class="warn">请关闭 TUN</span><span class="sep">·</span><span>保护已就绪</span>
+        </div>
+      </div>
+
+      <div class="egress-card">
+        <div class="egress-heading"><span class="egress-symbol">◈</span><span>代理出口</span><button class="refresh-egress">↻</button></div>
+        <div class="egress-main">172.235.63.91</div>
+        <div class="egress-detail" title="AS63949 Akamai Connected Cloud">US · Los Angeles<span class="egress-org"> · AS63949 Akamai Connected Cloud</span></div>
+        <div class="egress-meta">IPinfo · 更新于 2026-12-04 20:12:45</div>
+      </div>
+
+      <div class="app-list">
+        <div class="app-rows">
+          <div class="app-row">
+            <div class="app-icon icon-cx">X</div>
+            <div class="app-name">Codex 桌面</div>
+            <div class="switch on"></div>
+            <button class="remove-app">×</button>
+          </div>
+          <div class="app-row">
+            <div class="app-icon icon-cx">X</div>
+            <div class="app-name">Codex 服务</div>
+            <div class="switch on"></div>
+            <button class="remove-app">×</button>
+          </div>
+          <div class="app-row">
+            <div class="app-icon icon-ag">A</div>
+            <div class="app-name">Antigravity</div>
+            <div class="switch"></div>
+            <button class="remove-app">×</button>
+          </div>
+        </div>
+        <div class="add-row">+ 添加应用</div>
+      </div>
+
+      <div class="footer">
+        <div class="footer-label">防直连保护</div>
+        <div class="switch on"></div>
+        <div class="footer-spacer"></div>
+        <div class="footer-actions">
+          <button class="gear">⚙</button>
+          <button class="exit-link">退出</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>
