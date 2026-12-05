@@ -1,17 +1,21 @@
 # ProcCage
 
-ProcCage 是一个面向 Windows 的轻量级中文托盘工具，让选定的应用通过本机 Clash/Mihomo SOCKS5 端口连接，其他应用保持原有网络路径。它使用 Go 和 Wails 构建桌面界面，通过注入自研 Hook DLL 在进程内改写连接目标，配合常驻防火墙阻断实现故障关闭。
+ProcCage 是一个面向 Windows 的轻量级中文托盘工具，让选定的应用通过**独立于你日常使用的** Clash/Mihomo 通道连接，其他应用保持原有网络路径。它使用 Go 和 Wails 构建界面，通过注入自研 Hook DLL 在进程内改写连接目标，配合常驻防火墙阻断实现故障关闭。
 
-> **当前状态：开发中。**
-> 经 ProcCage 托管的进程在上游断开时会被拒绝而非回退直连，这一点已用受控实验验证；但 GUI 交互、Chromium 沙箱、32 位程序等场景尚未完成验收。**不要依赖本项目保护敏感流量**，也不要把界面状态或单次 IP 查询视作安全保证。
+> **当前状态：V1.0 开发中，尚未完成完整防泄漏验收。**
+> 经 ProcCage 托管的进程在上游断开时会被拒绝而非回退直连，这一点已用受控实验验证；但防火墙规则的真实写入、TUN 冲突下的端到端阻断、节点切换后的出口变化、Codex 桌面版适配等均**尚未验证**。**不要依赖本项目保护敏感流量**，也不要把界面状态或单次 IP 查询视作安全保证。完整清单见 [SECURITY.md](SECURITY.md)。
 
 ## 这个工具解决什么问题
 
-**它做的**：让经 ProcCage 启动的应用走指定代理端口，其他应用不动。用于日常分流，例如让 Codex、Antigravity 走节点出口，同时浏览器、通讯软件保持本地网络。
+**它做的**：让经 ProcCage 启动的应用走**专用**代理通道，其他应用不动。用于日常分流，例如让 Antigravity 走某个节点出口，同时浏览器、通讯软件保持本地网络。
 
-**它保证的**：托管进程的连接会先被 Hook 改写到本机中继，中继再连上游。上游不可用时连接直接失败，不会回退直连；进程只能通过中继访问外网，其直连路径被常驻防火墙阻断。
+**它保证的**：
 
-**它不保证的**：未经 ProcCage 启动的进程、32 位程序、Chromium 沙箱子进程、以及不经过 Winsock 的流量。详见「安全与已知限制」。
+- 专用通道不可用时**拒绝提供保护**，绝不回退到你的日常端口（7897/7890）。回退会让流量跑到"专用节点选择"不起作用的通道上，看起来正常、实际隔离已失效。
+- 受管进程的连接会先被 Hook 改写到本机中继，中继再连专用上游。上游不可用时连接直接失败，不会回退直连。
+- 启动前同步校验四项条件（无 TUN/系统代理冲突 → 专用通道与节点有效 → 防火墙规则真实生效 → Hook 注入成功），任一项失败即中止。
+
+**它不保证的**：未经 ProcCage 启动的进程、32 位程序、不经过 Winsock 的流量、走共享解释器（node/git/python）的流量。详见 [SECURITY.md](SECURITY.md)。
 
 ## 为什么这样可以做到故障关闭
 
@@ -21,143 +25,196 @@ ProcCage 是一个面向 Windows 的轻量级中文托盘工具，让选定的�
 
 **代价**：Hook 必须在进程启动时注入，所以受管应用需要从 ProcCage 启动，不能先开程序再拨开关。
 
-## 能力一览
-
-- 管理需要走代理的 Windows 应用，未纳入规则的应用保持直连。
-- 观察本机 SOCKS5 端口、系统代理和 TUN 状态，提示异常。
-- 在代理出口发生变化时提示，并允许重新锁定出口 IP。
-- 查看代理出口 IP、地区、网络归属和查询时间。信息经本机 SOCKS5 代理获取，约每五分钟更新，也可手动刷新；数据源不可用时显示未知或上次结果。
-- 使用应用级开关、添加和移除应用，以及配置 UDP、IPv6 和开机启动选项。
-- 在设置中只读查看 Clash Verge 的可用节点；独立节点的创建与切换尚未接入，当前流量仍使用设置的 SOCKS5 端口。
-
-ProcCage 不提供代理节点，也不是 VPN、虚拟机或完整的应用沙箱。它不会自动安装 Clash，不修改 Clash 的节点配置；默认使用本机 SOCKS5 端口，首次创建配置时会尝试检测常见端口。
-
-## 工作方式
+## 核心设计：专用通道，零回退
 
 ```text
 ProcCage 托管启动
   └─ CreateProcess(SUSPENDED) → 注入 hook64.dll → 校验 → Resume
         ↓
-受管应用 → Hook 改写目标为 127.0.0.1:<中继端口> → 自研中继 → Clash SOCKS5 → 节点
+受管应用 → Hook 改写目标为 127.0.0.1:<中继端口> → 自研中继 → 127.0.0.1:7898（专用）→ ProcCage-Node 组
         ↓
 Windows 防火墙常驻阻断该应用的其他出站（loopback 不受影响）
 ```
 
-两个组件：
+**专用通道从哪来**：由 Clash Verge 的**全局扩展脚本**在你的配置里追加一个 `ProcCage-Node` 组和一个 `127.0.0.1:7898` 的 socks 入口。ProcCage 只读写这一个组，你原有的策略组、节点选择、7897 端口一概不动，也不会改写订阅 YAML。配置方法见 [Clash Verge 扩展脚本文档](docs/CLASH_VERGE_EXTENSION.md)。
 
-- **hook64.dll**：注入受管进程，在用户态把 `ConnectEx` / `connect` 的目标改写成回环，DNS 返回 Fake-IP，UDP 与 IPv6 按开关丢弃。子进程通过 `CreateProcessW` 自动继承注入。
-- **本地中继**：运行在 ProcCage 进程内，按源端口还原原始目标，用 SOCKS5 连上游，域名以 `ATYP=0x03` 透传由远端解析。
+**零回退规则**：独立模式下，如果 `7898` 不可用，ProcCage 判定为"专用入口未建立"并拒绝保护，**不会**改用你的 7897。首次启动、运行中、配置重载后都保持这个约束。
 
-**为什么这样能故障关闭**：Hook 在数据包进入内核前就把目标改成了回环，所以防火墙常驻阻断看到的只是 `127.0.0.1`，不会误拦正常转发；而上游断开时中继直接关闭连接，应用拿到错误而不是回退直连。这一点已用受控实验验证（见 [Stage B 记录](docs/STAGE_B.md)），但**仅覆盖经 ProcCage 启动的进程**。
+## 首次使用会遇到的五种状态
+
+ProcCage 明确区分五种"未就绪"，每种给出不同的下一步，**只有真正缺脚本时才提示复制脚本**：
+
+| 状态 | 含义 | 你需要做什么 |
+| --- | --- | --- |
+| `Clash 未运行` | 本机 Clash 端口无响应 | 启动 Clash Verge（ProcCage 不会替你启动或修改它） |
+| `专用入口未建立` | Clash 在跑，但没有 7898 入口 | 启用扩展脚本（这是唯一会提示复制脚本的状态） |
+| `未选择节点` | 入口已就绪，组内未选节点 | 到节点列表选一个并点"应用节点" |
+| `配置错误` | 组缺失、非可选组或没有成员 | 检查扩展脚本是否已正确合并并刷新 |
+| `验证失败` | 入口与节点就绪，但出口验证未通过 | 查看错误详情；期间保持阻断 |
+
+## 冲突处理：TUN 与系统代理
+
+检测到 TUN 或系统代理开启时，ProcCage **不会替你关闭**，而是：
+
+1. 拒绝启动新的受管应用；
+2. 暂停现有受管通道并断开在途连接；
+3. 上报"环境冲突 · 已阻断"——这是**主动阻断**，不是故障；
+4. 暂停期间保留原节点名与上次出口信息，不会显示成"节点已删除"；
+5. 你关闭冲突项后，重新验证通过才恢复放行。
+
+## 应用四态
+
+列表里每个应用只会处于以下四态之一，副文案直接来自后端实时检查，不是静态图标：
+
+| 状态 | 含义 | 主按钮 |
+| --- | --- | --- |
+| `未运行` | 没有任何相关进程 | 启动 |
+| `运行中 · 已隔离` | 由 ProcCage 启动，Hook 与规则均已生效 | 重启隔离 |
+| `运行中 · 未受管` | 你自己先打开的实例，没有 Hook | 重启隔离 |
+| `运行中 · 已阻断` | 进程在跑，但通道暂停/冲突/离线 | 重启隔离 |
+
+**"未受管"是刻意暴露的状态**：一个没被注入的进程只能被防火墙挡住，而不是被代理。界面不会把它说成"已隔离"。对未受管实例点"重启隔离"时，ProcCage 会先提示你保存工作，**不会直接强杀**；若该实例尚未关闭，启动会被拒绝并说明原因。
+
+## 安全退出与残留清理
+
+- **退出**：存在受管应用时，提示保存工作并优先正常关闭；若仍有受管进程存活或无法确认安全状态，**不会**无条件删光防火墙规则——那样会让被阻断的应用突然获得完整网络访问。此时保留规则并提示你手动处理。
+- **清理系统残留**：先检查受管进程状态，再列出将要删除的 `ProcCage-*` 规则与 `ProcCage` 开机任务，需二次确认，且只清理确认属于 ProcCage 的资源。
+- **独立恢复脚本**：主程序打不开时，用发行目录里的 `recover-proccage.cmd`（双击，自动请求管理员权限）或 `recover-proccage.ps1`。它只清理 ProcCage 自己的规则与开机任务，并输出 Clash 扩展脚本的恢复步骤，不会关闭 Clash、不改系统代理/TUN、不结束你的应用。
+
+```powershell
+# 只预览，不删除
+powershell -ExecutionPolicy Bypass -File .\recover-proccage.ps1 -WhatIf
+```
 
 ## 运行环境
 
 - Windows 10/11，x64；需要 WebView2 运行时。
-- 本机已安装并启动 Clash/Mihomo，且配置了可用的 SOCKS5 或混合端口。
-- 为符合本项目的预期使用方式，关闭 Clash 的系统代理和 TUN。
-- **管理员权限**：注入需要创建远程线程，常驻阻断需要写防火墙规则。
-- 管理 32 位程序暂不支持：检测到 32 位子进程会直接终止。
-
-首次创建配置时会尝试发现正在运行的 Codex 桌面进程、常见位置的 Antigravity 和常见 SOCKS5 端口。自动发现仅覆盖已识别的进程和路径；已存在配置不会被自动覆盖，也不能保证发现所有子进程。
-
-## 准备 Hook DLL
-
-`hook64.dll` 由仓库内的 `native/` 源码编译，随发布包分发。从源码构建：
-
-```powershell
-.\native\build-hook.ps1          # 需要 64 位 MinGW-w64 gcc
-```
-
-产物必须位于 `ProcCage.exe` 同级的 `bin` 目录：
-
-```text
-ProcCage.exe
-bin/
-└── hook64.dll
-```
-
-缺少该 DLL 时，托管启动会被拒绝（fail-closed），不会让应用在无保护状态下运行。
-
-## 使用
-
-1. 启动 Clash，确认其 SOCKS5 端口；在 Clash 中关闭系统代理和 TUN。
-2. 启动 ProcCage，在设置中确认端口。若未自动发现目标应用，点击“添加应用”并选择其 `.exe`。
-3. 检查应用列表与开关。目录扫描会查找部分同目录或子目录程序，它不是完整的动态进程树追踪。
-4. 根据需要在设置中锁定出口 IP。出口卡片显示最近一次经代理查询到的数据，地区和运营商可能不可用；它不检测 DNS、WebRTC、IP 纯净度或账户风险。
-5. 点击右上角“×”隐藏到托盘；点击主界面“退出”或设置页“退出 ProcCage”彻底退出。
-
-**退出行为：**程序会停止由它管理的引擎并尝试清理应急防火墙规则。退出后不再提供进程代理保护，受管程序可能使用系统原有网络路径。请先关闭不应直连的应用。
-
-## 安全与已知限制
-
-- **保护范围限于经 ProcCage 启动的进程。** 你自己先打开的程序没有被注入，只受防火墙阻断影响：它们会被挡在代理之外，而不是被代理。
-- **必须从 ProcCage 启动。** 启动前已经运行的进程没有 Hook，旧连接也不在新规则内。
-- **32 位程序不支持。** 检测到 32 位子进程会终止它并报错，不会无保护放行。
-- **子进程覆盖依赖 `CreateProcessW`。** 通过 `ShellExecuteEx`、`CreateProcessAsUserW` 或服务等方式拉起的进程可能漏掉。
-- **Chromium 沙箱未验证。** Electron/Chromium 的 Network Service 子进程可能拒绝加载未签名 DLL，尚未实测。
-- **DNS 合成是本地应答。** A 查询返回 `198.18.0.0/15` 的 Fake-IP，AAAA 与其他类型返回 NODATA。若应用自行实现 DNS 直发 UDP，仍由 `sendto` 阻断兜底。
-- **回环豁免依赖系统行为。** 常驻阻断不拦 loopback 是实测结论（[Stage B 记录](docs/STAGE_B.md)），更换 Windows 大版本后需重新验证。
-- **Windows 防火墙状态会被修改。** ProcCage 以 `ProcCage-Guard-` 前缀管理规则；异常退出后应检查残留规则。
-- **未签名 DLL 可能被杀软拦截。** 自行编译的 hook 容易被启发式判定，需要时加入排除项。
-
-安全问题请参阅 [SECURITY.md](SECURITY.md)。
-
-## 配置与隐私
-
-配置保存在 `ProcCage.exe` 所在目录的 `data/config.json`；生成的引擎规则也位于该目录。配置可能包含本机应用路径及锁定的出口 IP，不应公开提交或随意分享。运行数据、生成的规则和第三方引擎二进制已在 `.gitignore` 中排除。
-
-出口信息查询会通过配置的本机 SOCKS5 代理请求第三方服务（IPinfo、Cloudflare、ifconfig.me 或 icanhazip.com）；对应服务可以看到代理的出口地址。查询结果为外部服务的估计，不代表安全等级或账户可用性。
+- 本机已安装并启动 Clash Verge，且已按文档启用扩展脚本（建立 `ProcCage-Node` 组与 7898 入口）。
+- **管理员权限**：注入需要创建远程线程，常驻阻断需要写防火墙规则（`ProcCage.exe` 的 manifest 已声明 `requireAdministrator`）。
+- 32 位程序不支持：检测到 32 位子进程会直接终止并报错，不会无保护放行。
 
 ## 从源码构建
 
-依赖：Windows、Go 1.23 或更新版本、Node.js 22、WebView2 和 Wails CLI 2.12。全新检出后，先生成前端资源，再执行 Go 测试或构建：
+依赖：Windows、Go 1.23+、Node.js 22、WebView2、Wails CLI 2.12、64 位 MinGW-w64 gcc（编译 Hook DLL）。
 
 ```powershell
+# 1. 前端
 cd frontend
 npm ci
 npm run build
 cd ..
-go test ./...
-go vet ./...
-go install github.com/wailsapp/wails/v2/cmd/wails@v2.12.0
+
+# 2. 编译 hook64.dll（产物到 build/bin/bin）
+.\native\build-hook.ps1 -CC "C:\msys64\mingw64\bin\gcc.exe"
+
+# 3. 校验
+go vet $(go list ./... | grep -v 'tools/poc')
+go test -race -timeout 30s ./...
+
+# 4. 打包
 wails build
 ```
 
-默认可执行文件为 `build/bin/ProcCage.exe`。引擎文件不包含在构建中，需要按前文准备。开发模式可运行 `wails dev`。首次运行会创建 `build/bin/data/`，不会自动将其提交到 Git。
+产物齐全时 `build/bin/` 下应有：
 
-## 测试与验收
-
-`go test ./...` 覆盖配置读写、SOCKS5 握手、部分规则生成、进程发现和后台命令。可选的出口查询测试需要已有 SOCKS5 服务：
-
-```powershell
-$env:PROCCAGE_TEST_SOCKS_PORT = '7897'  # 替换为自己的端口
-go test -count=1 -run TestLiveProxyEgress -v ./internal/control
-Remove-Item Env:PROCCAGE_TEST_SOCKS_PORT
+```text
+build/bin/ProcCage.exe
+build/bin/bin/hook64.dll
+build/bin/recover-proccage.cmd
+build/bin/recover-proccage.ps1
 ```
 
-真实验收应在可恢复的独立测试环境中，使用不同名称的受管与对照测试程序，以及可检查来源 IP 的测试服务。分别记录正常分流、Clash 断开与恢复、出口漂移、引擎崩溃、目标子进程、DNS、UDP、IPv6、应用退出和防火墙清理结果。不能用“客户端请求失败”单独证明服务端没有收到直连请求。
+缺少 `hook64.dll` 时受管启动会被拒绝（fail-closed），不会让应用在无保护状态下运行。
 
-仓库中的 `tools/poc` 是用于手工实验的测试辅助程序，不会随应用发布。现阶段测试不覆盖真实故障下的零泄漏，发布前必须补齐。已执行的隔离实验和发现见 [网络验证记录](docs/TEST_RESULTS.md)。
+**注意**：`native\build-hook.ps1` 需要 MinGW 的 `bin` 在 `PATH` 中（子进程 `cc1` 依赖其中的 DLL）。若报 `gcc failed with exit code 1` 却无输出，先补 PATH：
+
+```powershell
+$env:PATH = "C:\msys64\mingw64\bin;$env:PATH"
+```
+
+## 可复现实测
+
+### 阶段 4 命令行验证
+
+`tools/poc/stage4verify` 直接调用产品包，在你自己的机器上复现四项结论：
+
+```bash
+go run ./tools/poc/stage4verify
+```
+
+它检查：专用端口不可用时是否回退主端口、TUN/系统代理冲突检测、上游不可用时的闭锁行为、五态互斥。每项打印 PASS/FAIL 与背后的具体观测值。
+
+本机实测输出（2026-12-05，Windows 10.0.26300）：
+
+```text
+user mixed port 7897 alive=true
+dedicated port  7898 alive=false (refused)
+channelTarget decision = 0
+PASS: 专用入口缺失时判定为 0（拒绝保护），未回退到 7897
+
+TunOn()=true SystemProxyOn()=false conflict=true (TUN 模式已开启)
+PASS: 冲突检测返回真实后端状态，未做自动关闭
+
+stats accepted=1 proxied=0 upstreamFail=1 noMapping=0
+PASS: 上游不可用时连接被拒绝，proxied=0，未回退直连
+```
+
+### 阶段 1 真实应用注入
+
+`tools/poc/winhook/stage1verify` 用生产注入器启动真实应用并统计进程树与中继计数（需要一个受控上游，见 `tools/poc/winhook/upstream`）。Antigravity 2.37.0 实测结果：8 个进程全部注入成功、0 次拒绝；上游收到 `CONNECT oauth2.googleapis.com:443 (atyp=0x03)`，即域名而非 IP，本地无 DNS 泄露；断流时 `accepted=15 proxied=0 upstreamFail=15`，无回退。完整数据见 [SECURITY.md](SECURITY.md)。
+
+### 单元测试
+
+`go test ./...` 覆盖配置归一化、五态判定、零回退契约、共享工具排除、中继暂停断连、SOCKS5 握手、规则命令构造等。可选的出口查询测试需要已有 SOCKS5 服务：
+
+```bash
+PROCCAGE_TEST_SOCKS_PORT=7897 go test -count=1 -run TestLiveProxyEgress -v ./internal/control
+```
+
+真实验收应在可恢复环境中，用不同名称的受管与对照程序，以及能检查来源 IP 的服务端，分别记录正常分流、Clash 断开与恢复、出口漂移、引擎崩溃、子进程、DNS、UDP、IPv6、退出与防火墙清理。**不能用"客户端请求失败"单独证明服务端没有收到直连请求。**
+
+## 已知限制
+
+完整清单与未验证项见 [SECURITY.md](SECURITY.md)，要点：
+
+- **防火墙规则尚未真机验证。** 本轮开发会话无管理员权限，规则相关逻辑仅经单元测试验证命令构造。
+- **TUN 冲突下的端到端阻断未验证。** 检测与状态判定已验证，流量级效果未测。
+- **Codex 桌面版未验证。** 本机未安装。
+- **`proxy-providers` 兼容性未验证。** 带该段的订阅能否生成组成员**未经实测**，界面与文档不得声称已支持。
+- **节点切换的出口变化未验证。** 当前专用端口未建立，无法执行。
+- **Chromium 沙盒结论仅限 Antigravity 2.37.0 与本机环境。** 不外推至其他 Chromium 应用或其他版本。
+- **32 位程序不支持**，检测后直接终止。
+- **共享工具进程没有防火墙兜底**（`node.exe`/`git.exe`/`python.exe`/`cmd.exe`/`powershell.exe`/`pwsh.exe`/`conhost.exe` 等）。按名建规则会波及无关软件，因此严格排除；代价是纯走这些解释器的网络行为在注入失败时只会失去代理，不会被阻断。
+- **`dnsapi.dll` 未常驻时 `DnsQuery` 钩子不生效。** 实测 8 个进程均如此；当前靠 `GetAddrInfoW` + 本地 DNS 合成器实现零本地解析，`DnsQuery` 是已知空档。
+- **子进程覆盖依赖 `CreateProcessW`。** 通过 `ShellExecuteEx`、`CreateProcessAsUserW` 或服务拉起的进程可能漏掉。
+
+## 配置与隐私
+
+配置保存在 `ProcCage.exe` 所在目录的 `data/config.json`，可能含本机应用路径、控制接口地址与锁定的出口 IP，不应公开提交或随意分享。控制接口 secret 只存于本地且从不下发到界面。
+
+出口信息查询会通过**专用通道**请求第三方服务（IPinfo、Cloudflare、ifconfig.me 或 icanhazip.com）；对应服务能看到代理出口地址。查询结果为外部服务估计，不代表安全等级、IP 纯净度或账户可用性。基础 IP 元数据查询失败与出口通道验证失败是两件不同的事，界面分别标注；查询失败时区分"未知（从未成功）"与"过期（沿用上次）"。
 
 ## 目录结构
 
 ```text
-├── app.go                 应用状态和前后端接口
-├── main.go                Wails 入口
-├── frontend/              中文界面和 Wails 绑定
-├── internal/config/       配置持久化
-├── internal/control/      端口、系统状态和出口查询
+├── app.go                 状态机、五态契约、启动门禁
+├── api.go                 应用/节点/设置/退出等前端接口
+├── main.go                Wails 入口（无 AlwaysOnTop）
+├── frontend/              中文界面（深色紧凑，单一滚动区）
+├── internal/channel/      五态判定与冲突描述（纯函数，可单测）
+├── internal/config/       配置持久化与强制开关归一化
+├── internal/control/      端口探活、TUN/系统代理、出口查询
 ├── internal/discovery/    常见目标应用发现
-├── internal/relay/        本地中继与 DNS 合成
+├── internal/engine/       目录扫描与保护路径边界（共享工具排除）
+├── internal/relay/        本地中继、DNS 合成、暂停/断连
 ├── internal/launcher/     挂起注入启动器
-├── internal/engine/       目录扫描
-├── native/                Hook DLL 源码与 MinHook
-├── internal/fallback/     防火墙应急规则
-├── internal/tray/         Windows 托盘
+├── internal/icons/        ExtractIconEx + GDI 真实图标提取
+├── internal/fallback/     防火墙常驻规则与生效校验
+├── internal/tray/         原生 Windows 托盘（三项菜单）
 ├── internal/winexec/      后台系统命令
-├── tools/poc/             独立测试辅助程序
-├── build/                 窗口图标、构建和安装资源
-└── .github/workflows/     Windows 自动构建和测试
+├── native/                Hook DLL 源码与 MinHook
+├── tools/poc/             独立测试辅助程序（不随发布分发）
+└── build/                 图标、构建资源与独立恢复脚本
 ```
 
 ## 参与贡献

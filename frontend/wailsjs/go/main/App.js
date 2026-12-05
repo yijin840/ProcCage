@@ -6,12 +6,24 @@ export function AddApp(arg1, arg2, arg3) {
   return window['go']['main']['App']['AddApp'](arg1, arg2, arg3);
 }
 
+export function ApplyNode() {
+  return window['go']['main']['App']['ApplyNode']();
+}
+
 export function ApplyState(arg1) {
   return window['go']['main']['App']['ApplyState'](arg1);
 }
 
+export function CleanResiduals() {
+  return window['go']['main']['App']['CleanResiduals']();
+}
+
 export function ConfigPath() {
   return window['go']['main']['App']['ConfigPath']();
+}
+
+export function DiscoveredApps() {
+  return window['go']['main']['App']['DiscoveredApps']();
 }
 
 export function GetNodeGroup() {
@@ -22,12 +34,12 @@ export function GetState() {
   return window['go']['main']['App']['GetState']();
 }
 
-export function LaunchApp(arg1) {
-  return window['go']['main']['App']['LaunchApp'](arg1);
+export function InspectResiduals() {
+  return window['go']['main']['App']['InspectResiduals']();
 }
 
-export function ListClashNodes() {
-  return window['go']['main']['App']['ListClashNodes']();
+export function LaunchApp(arg1) {
+  return window['go']['main']['App']['LaunchApp'](arg1);
 }
 
 export function OpenConfigDir() {

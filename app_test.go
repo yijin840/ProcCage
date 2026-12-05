@@ -48,7 +48,10 @@ func TestDecideMode(t *testing.T) {
 	}{
 		{"upstream down with kill switch", false, true, "", "", false, "offline", "代理离线", false},
 		{"upstream down without kill switch", false, false, "", "", false, "offline", "Clash 未运行", false},
-		{"alive and unlocked", true, true, "", "", false, "online", "规则未验证", false},
+		// No lock configured means there is nothing to verify, so the channel is
+		// reported by its real name. The old "规则未验证" text was removed by the
+		// frozen spec because it read as a defect on a working channel.
+		{"alive and unlocked", true, true, "", "", false, "online", "专用通道正常", false},
 		{"locked but probe failed", true, true, "1.2.3.4", "", false, "offline", "出口检测失败", false},
 		{"locked and matching", true, true, "1.2.3.4", "1.2.3.4", false, "online", "出口已锁定", false},
 		{"locked and drifted", true, true, "1.2.3.4", "5.6.7.8", false, "drift", "IP 漂移", true},

@@ -1,62 +1,107 @@
-export namespace config {
+export namespace main {
 	
-	export class App {
+	export class AppView {
 	    name: string;
-	    exe_path: string;
+	    exePath: string;
 	    enabled: boolean;
-	    scan_dir: boolean;
-	    processes: string[];
+	    state: string;
+	    icon: string;
+	    stateText: string;
+	    action: string;
+	    canStop: boolean;
 	
 	    static createFrom(source: any = {}) {
-	        return new App(source);
+	        return new AppView(source);
 	    }
 	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.name = source["name"];
-	        this.exe_path = source["exe_path"];
+	        this.exePath = source["exePath"];
 	        this.enabled = source["enabled"];
-	        this.scan_dir = source["scan_dir"];
-	        this.processes = source["processes"];
+	        this.state = source["state"];
+	        this.icon = source["icon"];
+	        this.stateText = source["stateText"];
+	        this.action = source["action"];
+	        this.canStop = source["canStop"];
 	    }
 	}
-
-}
-
-export namespace main {
-	
-	export class ViewState {
-	    mode: string;
-	    badge: string;
-	    clashText: string;
-	    clashOK: boolean;
+	export class EgressView {
+	    ip: string;
 	    region: string;
-	    ipLocked: boolean;
-	    systemProxy: boolean;
-	    tun: boolean;
-	    apps: config.App[];
-	    engineAlive: boolean;
-	    driftFrom: string;
-	    driftTo: string;
-	    lastError: string;
-	    clashPort: number;
-	    killSwitch: boolean;
-	    blockUDP: boolean;
-	    blockIPv6: boolean;
-	    silentStart: boolean;
-	    egressIP: string;
-	    egressRegion: string;
-	    egressCity: string;
-	    egressOrg: string;
-	    egressTimezone: string;
-	    egressSource: string;
-	    egressCheckedAt: string;
-	    egressError: string;
-	    nodeGroupReady: boolean;
-	    nodeCurrent: string;
+	    city: string;
+	    country: string;
+	    org: string;
+	    asn: string;
+	    netType: string;
+	    source: string;
+	    checkedAt: string;
+	    stale: boolean;
+	    error: string;
+	    verifyError: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new EgressView(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.ip = source["ip"];
+	        this.region = source["region"];
+	        this.city = source["city"];
+	        this.country = source["country"];
+	        this.org = source["org"];
+	        this.asn = source["asn"];
+	        this.netType = source["netType"];
+	        this.source = source["source"];
+	        this.checkedAt = source["checkedAt"];
+	        this.stale = source["stale"];
+	        this.error = source["error"];
+	        this.verifyError = source["verifyError"];
+	    }
+	}
+	export class ResidualReport {
+	    ruleCount: number;
+	    taskFound: boolean;
+	    managed: string[];
+	
+	    static createFrom(source: any = {}) {
+	        return new ResidualReport(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.ruleCount = source["ruleCount"];
+	        this.taskFound = source["taskFound"];
+	        this.managed = source["managed"];
+	    }
+	}
+	export class ViewState {
+	    guard: string;
+	    guardText: string;
+	    channelState: string;
+	    channelTitle: string;
+	    channelDetail: string;
+	    needsScript: boolean;
+	    nodeSelected: string;
+	    nodePending: string;
 	    nodeMembers: string[];
 	    nodePort: number;
 	    nodeError: string;
+	    clashConnected: boolean;
+	    clashPort: number;
+	    connectMode: string;
+	    controllerAddr: string;
+	    conflict: string;
+	    tun: boolean;
+	    systemProxy: boolean;
+	    engineAlive: boolean;
+	    guardRules: number;
+	    apps: AppView[];
+	    egress: EgressView;
+	    lastError: string;
+	    silentStart: boolean;
+	    version: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new ViewState(source);
@@ -64,37 +109,31 @@ export namespace main {
 	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
-	        this.mode = source["mode"];
-	        this.badge = source["badge"];
-	        this.clashText = source["clashText"];
-	        this.clashOK = source["clashOK"];
-	        this.region = source["region"];
-	        this.ipLocked = source["ipLocked"];
-	        this.systemProxy = source["systemProxy"];
-	        this.tun = source["tun"];
-	        this.apps = this.convertValues(source["apps"], config.App);
-	        this.engineAlive = source["engineAlive"];
-	        this.driftFrom = source["driftFrom"];
-	        this.driftTo = source["driftTo"];
-	        this.lastError = source["lastError"];
-	        this.clashPort = source["clashPort"];
-	        this.killSwitch = source["killSwitch"];
-	        this.blockUDP = source["blockUDP"];
-	        this.blockIPv6 = source["blockIPv6"];
-	        this.silentStart = source["silentStart"];
-	        this.egressIP = source["egressIP"];
-	        this.egressRegion = source["egressRegion"];
-	        this.egressCity = source["egressCity"];
-	        this.egressOrg = source["egressOrg"];
-	        this.egressTimezone = source["egressTimezone"];
-	        this.egressSource = source["egressSource"];
-	        this.egressCheckedAt = source["egressCheckedAt"];
-	        this.egressError = source["egressError"];
-	        this.nodeGroupReady = source["nodeGroupReady"];
-	        this.nodeCurrent = source["nodeCurrent"];
+	        this.guard = source["guard"];
+	        this.guardText = source["guardText"];
+	        this.channelState = source["channelState"];
+	        this.channelTitle = source["channelTitle"];
+	        this.channelDetail = source["channelDetail"];
+	        this.needsScript = source["needsScript"];
+	        this.nodeSelected = source["nodeSelected"];
+	        this.nodePending = source["nodePending"];
 	        this.nodeMembers = source["nodeMembers"];
 	        this.nodePort = source["nodePort"];
 	        this.nodeError = source["nodeError"];
+	        this.clashConnected = source["clashConnected"];
+	        this.clashPort = source["clashPort"];
+	        this.connectMode = source["connectMode"];
+	        this.controllerAddr = source["controllerAddr"];
+	        this.conflict = source["conflict"];
+	        this.tun = source["tun"];
+	        this.systemProxy = source["systemProxy"];
+	        this.engineAlive = source["engineAlive"];
+	        this.guardRules = source["guardRules"];
+	        this.apps = this.convertValues(source["apps"], AppView);
+	        this.egress = this.convertValues(source["egress"], EgressView);
+	        this.lastError = source["lastError"];
+	        this.silentStart = source["silentStart"];
+	        this.version = source["version"];
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {
@@ -114,25 +153,6 @@ export namespace main {
 		    }
 		    return a;
 		}
-	}
-
-}
-
-export namespace mihomo {
-	
-	export class Node {
-	    name: string;
-	    type: string;
-	
-	    static createFrom(source: any = {}) {
-	        return new Node(source);
-	    }
-	
-	    constructor(source: any = {}) {
-	        if ('string' === typeof source) source = JSON.parse(source);
-	        this.name = source["name"];
-	        this.type = source["type"];
-	    }
 	}
 
 }

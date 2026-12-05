@@ -29,6 +29,35 @@ type LocalConfig struct {
 	Controller string `yaml:"external-controller"`
 	Pipe       string `yaml:"external-controller-pipe"`
 	Secret     string `yaml:"secret"`
+
+	// Manual marks a controller the user typed in because automatic discovery
+	// did not find one. Only then are Controller/Secret taken as authoritative
+	// instead of being treated as a hint read from the Verge config file.
+	Manual bool `yaml:"-"`
+}
+
+// Resolve builds the controller config to use. In automatic mode it reads the
+// running Clash Verge configuration and ignores any manual fields. In manual
+// mode the user's values win, but a blank address still falls back to reading
+// the file, so a partial manual entry does not disable discovery entirely.
+func Resolve(dir string, manual bool, addr, secret string) (LocalConfig, error) {
+	if manual {
+		cfg := LocalConfig{Controller: strings.TrimSpace(addr), Secret: secret, Manual: true}
+		if cfg.Controller == "" {
+			// Nothing usable was typed; discovery is still better than refusing.
+			fileCfg, err := LoadVergeConfig(dir)
+			if err != nil {
+				return LocalConfig{}, err
+			}
+			fileCfg.Manual = true
+			return fileCfg, nil
+		}
+		if _, err := localTCP(cfg.Controller); err != nil {
+			return LocalConfig{}, err
+		}
+		return cfg, nil
+	}
+	return LoadVergeConfig(dir)
 }
 type Node struct {
 	Name string `json:"name"`
@@ -264,6 +293,17 @@ func usable(typ string) bool {
 
 // ListNodes tries the local named pipe and loopback controller without modifying either.
 func ListNodes(cfg LocalConfig) ([]Node, error) {
+	// In manual mode the address the user supplied is tried first and only
+	// then the discovered pipes. Doing it the other way round would silently
+	// ignore the manual entry whenever a pipe happened to exist, which is the
+	// exact situation manual mode is meant to solve.
+	if cfg.Manual && cfg.Controller != "" {
+		if c, err := tcpClient(cfg.Controller, cfg.Secret); err == nil {
+			if nodes, err := c.list(); err == nil {
+				return nodes, nil
+			}
+		}
+	}
 	candidates := append([]string{}, discoveredPipes()...)
 	if cfg.Pipe != "" {
 		candidates = append(candidates, cfg.Pipe)
@@ -388,6 +428,13 @@ func (c *client) selectManaged(name string) error {
 // pipe is preferred and verified; a loopback controller is only used when the
 // local user configured one explicitly.
 func withController(cfg LocalConfig, fn func(*client) error) error {
+	if cfg.Manual && cfg.Controller != "" {
+		c, err := tcpClient(cfg.Controller, cfg.Secret)
+		if err != nil {
+			return err
+		}
+		return fn(c)
+	}
 	candidates := append([]string{}, discoveredPipes()...)
 	if cfg.Pipe != "" {
 		candidates = append(candidates, cfg.Pipe)
