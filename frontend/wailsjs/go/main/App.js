@@ -10,10 +10,6 @@ export function ApplyNode() {
   return window['go']['main']['App']['ApplyNode']();
 }
 
-export function ApplyState(arg1) {
-  return window['go']['main']['App']['ApplyState'](arg1);
-}
-
 export function CleanResiduals() {
   return window['go']['main']['App']['CleanResiduals']();
 }
@@ -28,6 +24,14 @@ export function ConfigPath() {
 
 export function DiscoveredApps() {
   return window['go']['main']['App']['DiscoveredApps']();
+}
+
+export function ExtensionScript() {
+  return window['go']['main']['App']['ExtensionScript']();
+}
+
+export function FocusApp(arg1) {
+  return window['go']['main']['App']['FocusApp'](arg1);
 }
 
 export function ForceQuit() {

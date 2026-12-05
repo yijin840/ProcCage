@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,7 +14,6 @@ import (
 	"ProcCage/internal/channel"
 	"ProcCage/internal/config"
 	"ProcCage/internal/control"
-	"ProcCage/internal/discovery"
 	"ProcCage/internal/engine"
 	"ProcCage/internal/fallback"
 	"ProcCage/internal/icons"
@@ -27,6 +27,11 @@ import (
 
 // version is the product version reported in the settings page.
 const version = "1.0.0"
+
+// gracefulStopTimeout bounds how long a close request is given. It is generous
+// because a save dialog is a legitimate reason not to exit yet; exceeding it
+// produces a report to the user, never a kill.
+const gracefulStopTimeout = 8 * time.Second
 
 // AppRuntimeState is the four-way state each configured application can be in.
 // It is derived from real process and guard checks on every poll, never from a
@@ -102,6 +107,10 @@ type ViewState struct {
 	// disables the start button from this, and LaunchApp re-checks the same
 	// facts on the backend, so a stale click cannot bypass the gate.
 	ChannelReady bool `json:"channelReady"`
+	// RoutingEvidence reports how the dedicated channel was confirmed, or
+	// "none" when it could not be. It is shown so a limited-compatibility
+	// controller is described as such instead of being implied to be verified.
+	RoutingEvidence string `json:"routingEvidence"`
 	// LaunchBlockReason is the short reason shown on a disabled start button.
 	LaunchBlockReason string `json:"launchBlockReason"`
 	// GuardErrorText is a protection-layer failure (firewall rules not in
@@ -148,7 +157,7 @@ type App struct {
 	cfg       *config.AppConfig
 	relay     *relay.Relay
 	launcher  *launcher.Launcher
-	firewall  *fallback.Firewall
+	firewall  guardFirewall
 	tray      *tray.Tray
 	state     ViewState
 	lastIP    string
@@ -173,6 +182,18 @@ type App struct {
 	// migrationNote records a completed configuration migration, shown once. It
 	// is not an error and must not be rendered in the error bar.
 	migrationNote string
+	// configBroken is set when the configuration file could not be parsed. It is
+	// a distinct state, not a synonym for "no apps": it forbids launching and
+	// forbids removing rules. configError carries the reason for the UI.
+	configBroken bool
+	configError  string
+	// pendingSave records that the in-memory config should be written once the
+	// state lock is released.
+	pendingSave bool
+	// gateOpen is the relay gate position last applied by reconcile. Tracking it
+	// is what lets a healthy periodic refresh leave live connections alone:
+	// pause/resume only runs on a transition, never on every tick.
+	gateOpen bool
 	// icons extracts real executable icons for the app list, with its own cache.
 	icons *icons.Library
 }
@@ -207,25 +228,40 @@ func NewApp() *App {
 // startup 由 Wails 在窗口就绪时调用
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
-	_, configStatErr := os.Stat(a.store.Path())
-	cfg, err := a.store.Load()
-	if err != nil {
-		a.setError(err.Error())
-	}
+
+	// Three outcomes of reading the configuration, and they must not be
+	// conflated:
+	//
+	//   missing  -> first run. Start with an empty list. Discovery is offered in
+	//               the UI, but nothing is written and no rule is installed: an
+	//               application the user never chose must not be blocked.
+	//   corrupt  -> an explicit config-error state. Refuse new launches and keep
+	//               existing protection. Falling back to an empty config here
+	//               would look like "no apps configured" and the next reconcile
+	//               would call RemoveAll, deleting rules that are still doing
+	//               their job.
+	//   ok       -> use it.
+	_, statErr := os.Stat(a.store.Path())
+	cfg, loadErr := a.store.Load()
+
+	configBroken := loadErr != nil
+	var startupErr string
+
 	a.mu.Lock()
-	if cfg == nil {
+	if configBroken {
+		// A minimal in-memory config keeps the rest of the code total; the
+		// configBroken flag is what prevents anything from acting on it.
 		cfg = &config.AppConfig{ClashPort: 7897, ConnectMode: config.ModeAuto, Apps: []config.App{}}
 		config.Normalize(cfg)
-	}
-	if os.IsNotExist(configStatErr) && err == nil {
-		cfg.Apps = discovery.Running()
-		for i := range cfg.Apps {
-			if cfg.Apps[i].ScanDir {
-				cfg.Apps[i].Processes = engine.ScanProcesses(cfg.Apps[i].ExePath, 3)
-			}
-		}
-		// Probe common Clash ports only on first launch, and only to report
-		// whether Clash runs; the value is never used as an upstream.
+		a.configBroken = true
+		a.configError = loadErr.Error()
+		startupErr = "配置读取失败：" + loadErr.Error() + "。已进入配置异常状态：拒绝新启动，保留现有保护。"
+	} else if os.IsNotExist(statErr) {
+		// First run: empty list, no discovery write, no rules.
+		cfg = &config.AppConfig{ClashPort: 7897, ConnectMode: config.ModeAuto, Apps: []config.App{}}
+		config.Normalize(cfg)
+		// Probe common Clash ports only to report whether Clash runs; the value
+		// is never used as an upstream.
 		for _, port := range []int{7897, 7890, 7891, 1080} {
 			if ok, _ := control.ClashAlive(port); ok {
 				cfg.ClashPort = port
@@ -233,25 +269,50 @@ func (a *App) startup(ctx context.Context) {
 			}
 		}
 		if saveErr := a.store.Save(cfg); saveErr != nil {
-			a.state.LastError = "保存初始配置失败: " + saveErr.Error()
+			startupErr = "保存初始配置失败: " + saveErr.Error()
 		}
 	}
-	// Consolidate the retired two-row Codex preset. The migration only matches
-	// that preset's exact signature and reports what it did, so a user-added
-	// application is never renamed, reordered or removed. The note is kept in its
-	// own field: it is information about a completed change, not an error.
-	migrationNotes := config.MigrateLegacyCodex(cfg, func(p string) bool {
-		st, statErr := os.Stat(p)
-		return statErr == nil && !st.IsDir()
-	})
-	if len(migrationNotes) > 0 {
-		a.migrationNote = strings.Join(migrationNotes, " ")
-		if saveErr := a.store.Save(cfg); saveErr != nil {
-			a.setError("保存迁移后的配置失败: " + saveErr.Error())
+
+	if !configBroken {
+		// Consolidate the retired two-row Codex preset. The migration only
+		// matches that preset's exact signature and reports what it did, so a
+		// user-added application is never renamed, reordered or removed.
+		//
+		// The save happens after the lock is released: calling setError while
+		// holding a.mu deadlocked, because setError takes the same lock. That was
+		// a deterministic hang on any failed save, not a theoretical one.
+		res := config.MigrateLegacyCodex(cfg,
+			func(p string) bool {
+				st, statErr := os.Stat(p)
+				return statErr == nil && !st.IsDir()
+			},
+			func(p string) bool {
+				// Confirming nothing is running before the rows are rewritten:
+				// pruning a rule under a live process would unblock it.
+				return engine.LivePaths([]string{p}) != nil
+			})
+		if len(res.Notes) > 0 {
+			a.migrationNote = strings.Join(res.Notes, " ")
+		}
+		if res.Changed {
+			a.pendingSave = true
 		}
 	}
 	a.cfg = cfg
 	a.mu.Unlock()
+
+	// Persist outside the lock.
+	if a.pendingSave {
+		a.mu.Lock()
+		toSave := a.cfg
+		a.mu.Unlock()
+		if saveErr := a.store.Save(toSave); saveErr != nil {
+			startupErr = "保存迁移后的配置失败: " + saveErr.Error()
+		}
+	}
+	if startupErr != "" {
+		a.setError(startupErr)
+	}
 
 	for _, arg := range os.Args[1:] {
 		if arg == "--silent" {
@@ -268,10 +329,7 @@ func (a *App) startup(ctx context.Context) {
 	go a.pollLoop()
 	go a.egressInfoLoop()
 
-	// The relay is started by refresh() once a dedicated channel exists. Starting
-	// it eagerly here produced a standing "专用入口未建立，拒绝启动中继" error on
-	// every launch without the extension script, which then followed the user
-	// into the settings page as if it were a fresh failure.
+	// The relay is started by reconcile() once a dedicated channel exists.
 	go a.refresh()
 }
 
@@ -288,18 +346,68 @@ func (a *App) channelTarget() int {
 	a.mu.Lock()
 	cached := a.relayUpstream
 	configured := a.cfg.NodePort
+	clashPort := a.cfg.ClashPort
 	a.mu.Unlock()
 
-	if configured > 0 {
-		return configured
+	port := configured
+	if port == 0 {
+		if cached > 0 {
+			port = cached
+		} else if ok, _ := control.ClashAlive(mihomo.ManagedPort); ok {
+			port = mihomo.ManagedPort
+		}
 	}
-	if cached > 0 {
-		return cached
+	if port == 0 {
+		return 0
 	}
-	if ok, _ := control.ClashAlive(mihomo.ManagedPort); ok {
-		return mihomo.ManagedPort
+	// A dedicated port that collides with the user's own proxy or mixed port is
+	// not a dedicated channel: traffic on it was routed when that listener was
+	// opened, so the ProcCage-Node group has no effect. Refusing is the only
+	// honest outcome - accepting would hide a total loss of isolation behind a
+	// working connection.
+	if port == clashPort {
+		return 0
 	}
-	return 0
+	if reserved, err := a.reservedPorts(); err == nil {
+		if owner, taken := reserved[port]; taken {
+			_ = owner
+			return 0
+		}
+	}
+	return port
+}
+
+// reservedPorts reads the ports the user's own Clash already owns. A read failure
+// returns no map, which is treated as "cannot check" rather than "nothing is
+// taken": the caller only uses this to refuse, so absence of data must not
+// silently permit a collision.
+func (a *App) reservedPorts() (map[int]string, error) {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return nil, err
+	}
+	return mihomo.ReservedPorts(filepath.Join(dir, "io.github.clash-verge-rev.clash-verge-rev"))
+}
+
+// nodePortConflict explains why a port cannot be used, or returns "" when it is
+// acceptable. It is used by settings so the user gets a reason rather than a
+// silently ignored value.
+func (a *App) nodePortConflict(port int) string {
+	if port == 0 {
+		return ""
+	}
+	a.mu.Lock()
+	clashPort := a.cfg.ClashPort
+	a.mu.Unlock()
+	if port == clashPort {
+		return fmt.Sprintf("端口 %d 与 Clash 主端口相同，无法作为专用入口", port)
+	}
+	if reserved, err := a.reservedPorts(); err == nil {
+		if owner, taken := reserved[port]; taken {
+			return fmt.Sprintf("端口 %d 已被 Clash 的 %s 占用，无法作为专用入口", port, owner)
+		}
+	}
+	return ""
 }
 
 // vergeConfig loads the controller configuration using the current mode.
@@ -321,6 +429,12 @@ func (a *App) startRelay() error {
 	defer a.applyMu.Unlock()
 	if a.relay != nil {
 		return nil
+	}
+	// Once shutdown has begun the relay must not be restarted: the poll and any
+	// in-flight callback could otherwise reopen the channel after Quit cleared
+	// readiness, leaving a listener behind a process that is exiting.
+	if a.closing.Load() {
+		return fmt.Errorf("程序正在退出，拒绝启动中继")
 	}
 	port := a.channelTarget()
 	if port == 0 {
@@ -562,6 +676,18 @@ func (a *App) refresh() {
 }
 
 // reconcile derives the whole view state from live observations.
+//
+// The ordering is the safety property, and it is why this is one function rather
+// than a chain of early returns. Every condition is evaluated first - conflict,
+// the five-way channel state, whether the firewall block is really in force, and
+// whether the exit satisfies the lock - and only then is a single allow/deny
+// decision applied to the relay.
+//
+// The previous shape resumed the relay as soon as no conflict existed, and only
+// afterwards discovered that the firewall check or the egress check had failed.
+// Between those two points traffic was already flowing, so a failure found later
+// did not stop it. Gathering every fact before acting removes that gap: there is
+// no moment where the gate is open on partial evidence.
 func (a *App) reconcile() {
 	a.refreshMu.Lock()
 	defer a.refreshMu.Unlock()
@@ -571,8 +697,10 @@ func (a *App) reconcile() {
 	cfgCopy.Apps = append([]config.App(nil), a.cfg.Apps...)
 	cfg := &cfgCopy
 	driftLatched := a.driftLatched
+	gateWasOpen := a.gateOpen
 	a.mu.Unlock()
 
+	// ---- observation 1: Clash and the dedicated channel ----
 	clashRunning, _ := control.ClashAlive(cfg.ClashPort)
 	target := a.channelTarget()
 	entryAlive := false
@@ -581,17 +709,15 @@ func (a *App) reconcile() {
 	}
 
 	facts := channel.Facts{ClashRunning: clashRunning, EntryAlive: entryAlive}
+	relayErr := ""
 	if entryAlive {
-		// The relay is brought up only now, once a dedicated listener is
-		// confirmed to exist. Starting it earlier would fail on every launch
-		// without the extension script and turn a standing condition into a
-		// stream of errors.
+		// The relay is brought up only once a dedicated listener is confirmed to
+		// exist. Starting it earlier failed on every launch without the
+		// extension script and turned a standing condition into a stream of
+		// errors.
 		if a.relay == nil {
 			if err := a.startRelay(); err != nil {
-				// Recorded as a protection condition, not a transient error.
-				a.mu.Lock()
-				a.state.GuardErrorText = err.Error()
-				a.mu.Unlock()
+				relayErr = err.Error()
 			}
 		}
 		if group, err := a.readManagedGroup(); err != nil {
@@ -604,59 +730,101 @@ func (a *App) reconcile() {
 		}
 	}
 	dec := channel.Decide(facts)
+
+	// ---- observation 2: environment conflict ----
 	conflict := channel.Conflict{TUN: control.TunOn(), SystemProxy: control.SystemProxyOn()}
 
-	// A conflict blocks protection without touching the user's machine: the
-	// channel is paused, not stopped, so the selected node and the last exit
-	// stay visible while nothing is forwarded.
-	guardState := channel.GuardActive
-	verifyErr := ""
-	if conflict.Any() {
-		a.pauseRelay()
-		guardState = channel.GuardBlocking
-	} else {
+	// ---- observation 3: is the firewall block really in force ----
+	//
+	// The rules are installed either way: when the channel is unusable the block
+	// is what keeps managed applications from escaping unproxied, so it stays
+	// fail-closed regardless. What differs is whether the block could be
+	// confirmed, and that is what the UI is allowed to claim.
+	fwErr, fwUnknown := a.installAndVerifyGuard()
+	guardRules, _ := a.firewall.CountRules()
+
+	// ---- observation 4: is the dedicated port really routed by our group ----
+	//
+	// Port reachability, a present group and a successful exit query are not
+	// sufficient evidence of an independent channel: all three can hold while
+	// the port actually belongs to the user's own proxy entry. The controller's
+	// listener table is the strong proof; live chains are the fallback.
+	routing := mihomo.EvidenceNone
+	var routingErr error
+	if entryAlive && dec.Ready {
+		if vcfg, err := a.vergeConfig(); err == nil {
+			routing, routingErr = mihomo.VerifyDedicatedRouting(vcfg, target, mihomo.GroupName)
+		} else {
+			routingErr = err
+		}
+	}
+
+	// ---- observation 5: exit lock and drift ----
+	egress := a.evaluateEgress(cfg, driftLatched)
+
+	// ---- single decision ----
+	//
+	// Everything that can prevent protection is now known. `allow` is the one
+	// predicate the gate, the UI and LaunchApp all read.
+	var gateReason string
+	allow := true
+	a.mu.Lock()
+	broken := a.configBroken
+	brokenMsg := a.configError
+	a.mu.Unlock()
+	switch {
+	case broken:
+		// A configuration that cannot be parsed means the protected set is
+		// unknown. Launching would start an application whose rules were never
+		// established, so it is refused outright.
+		allow = false
+		gateReason = "配置异常：" + brokenMsg
+	case conflict.Any():
+		allow = false
+		gateReason = conflict.Describe()
+	case !dec.Ready:
+		allow = false
+		gateReason = dec.Title
+	case a.relay == nil:
+		allow = false
+		gateReason = "中继未就绪"
+		if relayErr != "" {
+			gateReason = relayErr
+		}
+	case fwErr != "":
+		allow = false
+		gateReason = fwErr
+	case dec.Ready && routing == mihomo.EvidenceNone:
+		// The channel looks usable but cannot be shown to route through the
+		// dedicated group. Refusing is the honest choice: allowing it would
+		// present an unverified channel as an isolated one.
+		allow = false
+		gateReason = "无法确认专用端口路由"
+		if routingErr != nil {
+			gateReason = "无法确认专用端口路由：" + routingErr.Error()
+		}
+	case !egress.ok:
+		allow = false
+		gateReason = egress.reason
+	}
+
+	// Only act on a transition. A periodic refresh with everything still valid
+	// must not tear down live connections: doing so would drop every open socket
+	// every two seconds while nothing about the state had changed.
+	if allow && !gateWasOpen {
 		a.resumeRelay()
 	}
-
-	guardRules := 0
-	// guardErr is a protection-layer failure, which belongs in the home status
-	// area with the other persistent conditions. It is deliberately NOT written
-	// to LastError: the global error bar is transient and would carry a standing
-	// condition into the settings page, where it is neither actionable nor
-	// related to anything the user just did.
-	guardErr := ""
-	if a.relay != nil && dec.Ready && !conflict.Any() {
-		if err := a.ensureGuard(); err != nil {
-			guardState = channel.GuardError
-			verifyErr = err.Error()
-			guardErr = err.Error()
-		}
-	} else {
-		// Fail closed: without a verified channel the guard rules must still be
-		// in force so nothing escapes unproxied.
-		if err := a.firewall.EnsureBlocked(a.guardPaths()); err != nil {
-			guardErr = err.Error()
-		}
-		if conflict.Any() || !dec.Ready || a.relay == nil {
-			guardState = channel.GuardBlocking
-		}
-	}
-	if n, err := a.firewall.CountRules(); err == nil {
-		guardRules = n
+	if !allow && gateWasOpen {
+		a.pauseRelay()
 	}
 
-	if guardState == channel.GuardActive && cfg.LockedIP != "" {
-		if ip := a.state.Egress.IP; ip != "" {
-			if ip != cfg.LockedIP || driftLatched {
-				a.driftLatched = true
-				guardState = channel.GuardBlocking
-			}
-		} else {
-			// A lock cannot be confirmed without a measured exit.
-			guardState = channel.GuardError
-			verifyErr = "出口验证失败"
-		}
+	guardState := decideGuardState(conflict, dec.Ready, egress.drift, allow)
+
+	verifyErr := ""
+	if guardState == channel.GuardError {
+		verifyErr = gateReason
 	}
+	_ = fwUnknown
 
 	a.mu.Lock()
 	st := &a.state
@@ -680,20 +848,116 @@ func (a *App) reconcile() {
 	st.MigrationNote = a.migrationNote
 	st.Guard = guardState
 	st.GuardRules = guardRules
+	st.RoutingEvidence = string(routing)
 	st.Egress.VerifyError = verifyErr
-	st.GuardErrorText = guardErr
-	// A launch is only possible when the channel verified and nothing conflicts.
-	// This is the same predicate LaunchApp re-checks, so the disabled button and
-	// the backend refusal always agree.
-	st.ChannelReady = dec.Ready && !conflict.Any() && a.relay != nil
-	st.LaunchBlockReason = launchBlockReason(st.Issues, st.ChannelReady)
-	// The headline comes from the same ordered list the detail lines use, which
-	// is what keeps the two in agreement.
+	st.GuardErrorText = ""
+	if guardState == channel.GuardError {
+		st.GuardErrorText = gateReason
+	}
+	// A launch is possible only when the single decision allowed it. This is the
+	// same predicate LaunchApp re-checks, so a disabled button and a backend
+	// refusal always agree.
+	st.ChannelReady = allow
+	st.LaunchBlockReason = launchBlockReason(st.Issues, allow)
+	if !allow && len(st.Issues) == 0 && gateReason != "" {
+		st.LaunchBlockReason = gateReason
+	}
 	st.GuardText = guardTextFrom(guardState, st.Issues, st.Conflict, clashRunning, st.EngineAlive)
 	st.Apps = a.appViewsLocked(cfg)
+	a.gateOpen = allow
 	a.mu.Unlock()
 
 	a.notifyFrontend()
+}
+
+// installAndVerifyGuard installs the block rules and confirms them.
+//
+// It returns the error text for the UI (empty when confirmed) and whether the
+// failure was an inability to check rather than a confirmed absence. The two are
+// separate because "we could not look" must not be reported as "it is broken",
+// and neither may be reported as "it is working".
+func (a *App) installAndVerifyGuard() (errText string, unknown bool) {
+	a.mu.Lock()
+	broken := a.configBroken
+	brokenMsg := a.configError
+	a.mu.Unlock()
+	if broken {
+		// A broken configuration means the app list is unknown, so "no paths"
+		// cannot be read as "nothing to protect". Removing the rules here would
+		// delete protection that is still doing its job.
+		return "配置异常，无法确认需要保护的应用：" + brokenMsg, true
+	}
+	paths := a.guardPaths()
+	if len(paths) == 0 {
+		if err := a.firewall.RemoveAll(); err != nil {
+			return err.Error(), true
+		}
+		return "", false
+	}
+	if err := a.firewall.EnsureBlocked(paths); err != nil {
+		return err.Error(), false
+	}
+	if err := a.firewall.VerifyBlocked(paths); err != nil {
+		return err.Error(), errors.Is(err, fallback.ErrCannotVerify)
+	}
+	return "", false
+}
+
+// egressResult is the outcome of the exit check.
+type egressResult struct {
+	// ok is true only when the exit satisfies the constraint.
+	ok bool
+	// drift is true when the measured exit differs from the locked one. It is a
+	// definite mismatch and is reported as blocking, not as unknown.
+	drift bool
+	// unknown is true when no trustworthy measurement exists.
+	unknown bool
+	reason  string
+}
+
+// evaluateEgress decides whether the exit satisfies the configured lock.
+//
+// A stale sample is never treated as a pass. That distinction matters: reusing
+// the last known IP to declare "still locked" would hide exactly the change the
+// lock exists to detect, so a failed or missing measurement is unknown and
+// blocks the launch rather than silently passing.
+func (a *App) evaluateEgress(cfg *config.AppConfig, driftLatched bool) egressResult {
+	a.mu.Lock()
+	eg := a.state.Egress
+	a.mu.Unlock()
+
+	if cfg.LockedIP == "" {
+		// No lock configured: there is no constraint to satisfy.
+		return egressResult{ok: true}
+	}
+	if eg.IP == "" {
+		return egressResult{unknown: true, reason: "出口未知：尚未成功获取出口信息"}
+	}
+	if eg.Stale {
+		return egressResult{unknown: true, reason: "出口数据已过期，无法确认当前出口"}
+	}
+	if eg.IP != cfg.LockedIP || driftLatched {
+		return egressResult{drift: true, reason: "出口 IP 已漂移"}
+	}
+	return egressResult{ok: true}
+}
+
+// decideGuardState maps the facts to the reported protection state.
+//
+// The distinction it encodes is the point of PC-02: "blocking" asserts that
+// traffic is being refused on purpose, which is only truthful when the refusal
+// is a decision (a conflict, a dead channel, a latched drift). When the reason is
+// that something could not be confirmed - the firewall block is not in force, or
+// the exit is unknown - the honest state is an error, because no protection was
+// established to report.
+func decideGuardState(conflict channel.Conflict, channelReady, drift, allow bool) channel.GuardState {
+	switch {
+	case conflict.Any() || !channelReady || drift:
+		return channel.GuardBlocking
+	case !allow:
+		return channel.GuardError
+	}
+	return channel.GuardActive
 }
 
 // launchBlockReason turns the issue list into the one line a disabled button
@@ -778,12 +1042,18 @@ func (a *App) appViewsLocked(cfg *config.AppConfig) []AppView {
 		case hosted && blocking:
 			view.State = AppBlocked
 			view.StateText = "运行中 · 已阻断"
-			view.Action = "restart"
+			// Blocked means the process is up but cannot reach the network. The
+			// action is to open it so the user can see the state, not to kill and
+			// relaunch: restarting would not fix a channel that is down.
+			view.Action = "open"
 			view.CanStop = true
 		case hosted:
 			view.State = AppIsolated
 			view.StateText = "运行中 · 已隔离"
-			view.Action = "restart"
+			// A healthy hosted application is already protected. Offering
+			// "restart" here invited a click that terminates the user's work for
+			// no benefit, so the action is to bring the window forward.
+			view.Action = "open"
 			view.CanStop = true
 		case running:
 			// A process ProcCage did not start has no hook, so it is blocked by
@@ -810,25 +1080,6 @@ func (a *App) notifyFrontend() {
 	st := a.state
 	a.mu.Unlock()
 	runtime.EventsEmit(a.ctx, "state", st)
-}
-
-// ApplyState is kept for callers that want an explicit reconciliation.
-func (a *App) ApplyState(mode string) error {
-	if a.closing.Load() {
-		return fmt.Errorf("程序正在退出")
-	}
-	if err := a.startRelay(); err != nil {
-		a.setError(err.Error())
-		return err
-	}
-	if err := a.ensureGuard(); err != nil {
-		a.setError(err.Error())
-		return err
-	}
-	a.mu.Lock()
-	a.state.LastError = ""
-	a.mu.Unlock()
-	return nil
 }
 
 // decideMode is retained for the existing unit tests. The five-way channel

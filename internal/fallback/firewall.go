@@ -2,6 +2,7 @@ package fallback
 
 import (
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -12,6 +13,11 @@ import (
 const (
 	// guardPrefix marks permanent block rules owned by ProcCage.
 	guardPrefix = "ProcCage-Guard-"
+	// ownerTag is written into each rule's description and is the ownership
+	// proof the recovery script checks. A name prefix alone can be produced by
+	// any tool or by hand, so the tag is the shared contract between the code
+	// that creates rules and the script that removes them.
+	ownerTag = "ProcCage-managed"
 	// legacyPrefix is the old conditional-emergency prefix. It is cleaned up so
 	// an upgrade does not leave stale blocks behind.
 	legacyPrefix = "ProcCage-Emergency-"
@@ -94,7 +100,7 @@ func (f *Firewall) EnsureBlocked(paths []string) error {
 		}
 		out, err := f.exec("netsh", "advfirewall", "firewall", "add", "rule",
 			"name="+name, "dir=out", "action=block", "program="+path,
-			"enable=yes", "profile=any")
+			"enable=yes", "profile=any", "description="+ownerTag+": "+path)
 		if err != nil {
 			return fmt.Errorf("防火墙阻断 %s 失败: %w: %s", path, err, strings.TrimSpace(string(out)))
 		}
@@ -146,14 +152,73 @@ func (f *Firewall) ProbeLoopback(addr string) error {
 	return nil
 }
 
-// VerifyBlocked confirms that a rule for the given path really exists and is
-// enabled. This is the check the launch gate needs: EnsureBlocked returning
-// without error only means the command was accepted, while a rule can still be
-// disabled by group policy or removed by a cleanup tool between calls.
+// VerifyError distinguishes three outcomes that were previously collapsed into
+// one boolean. The difference drives what the UI may claim:
 //
-// It deliberately queries the effective rule rather than trusting the earlier
-// add: "we asked for a block" and "a block is in force" are different claims,
-// and only the second one may be reported to the user.
+//   - nil: the block is confirmed in force for every path.
+//   - ErrCannotVerify: the check itself could not run (no administrator rights,
+//     firewall service unavailable, policy store unreadable). Nothing is known,
+//     so the UI must report "protection unknown", never "blocked".
+//   - any other error: the check ran and the block is NOT in force. That is a
+//     real failure and must be reported as such.
+var ErrCannotVerify = errors.New("无法确认防火墙状态")
+
+// verifyScript builds the PowerShell probe.
+//
+// Four things are checked per rule, and each catches a different way a rule can
+// look present but not block:
+//
+//  1. The rule exists in the *effective* policy store. A rule visible only in a
+//     non-active store (a stale local store overridden by group policy) is not
+//     applied, so -PolicyStore ActiveStore is used explicitly.
+//  2. It is enabled, outbound, and blocking.
+//  3. Its application filter names the exact executable path. A rule with no
+//     application filter, or one pointing at a different file, blocks nothing
+//     here - and a name-prefix match alone would never reveal that.
+//  4. The firewall profile that is currently active has the firewall enabled.
+//     If the domain/private/public profile in force is off, no rule blocks
+//     anything, which is the case an existence check happily reports as fine.
+//
+// The script exits 2 when the probe cannot be evaluated, so "unknown" is
+// distinguishable from "not in force" by exit code rather than by parsing text.
+func verifyScript(name, path string) string {
+	// The path is embedded in single quotes; firewall paths cannot contain a
+	// single quote, but it is escaped anyway so a malformed path cannot break out.
+	escPath := strings.ReplaceAll(path, "'", "''")
+	return "" +
+		"$ErrorActionPreference='Stop';" +
+		"try{" +
+		"$r=Get-NetFirewallRule -DisplayName '" + name + "' -PolicyStore ActiveStore -ErrorAction Stop;" +
+		"}catch{" +
+		// No such rule in the active store is a definite "not in force", not an
+		// unknown: the probe ran and found nothing.
+		"exit 1" +
+		"};" +
+		"if(-not $r){exit 1};" +
+		"if($r.Enabled -ne 'True'){exit 1};" +
+		"if($r.Action -ne 'Block'){exit 1};" +
+		"if($r.Direction -ne 'Outbound'){exit 1};" +
+		"try{" +
+		"$af=$r|Get-NetFirewallApplicationFilter -ErrorAction Stop;" +
+		"}catch{exit 2};" +
+		"if(-not $af -or -not $af.Program){exit 1};" +
+		"if($af.Program -ne '" + escPath + "'){exit 1};" +
+		"try{" +
+		"$profiles=Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction Stop;" +
+		"}catch{exit 2};" +
+		"$on=$false;" +
+		"foreach($p in $profiles){if($p.Enabled -eq 'True'){$on=$true}};" +
+		"if(-not $on){exit 1};" +
+		"exit 0"
+}
+
+// VerifyBlocked confirms that a rule for the given path really exists, is
+// enabled, targets that exact executable, and sits under an enabled profile.
+//
+// This is the check the launch gate needs: EnsureBlocked returning without error
+// only means the command was accepted, while a rule can still be absent from the
+// active store, disabled by policy, scoped to another file, or neutralised by a
+// profile where the firewall is off.
 func (f *Firewall) VerifyBlocked(paths []string) error {
 	if len(paths) == 0 {
 		// Nothing managed means nothing to block, which is consistent rather
@@ -166,13 +231,27 @@ func (f *Firewall) VerifyBlocked(paths []string) error {
 		}
 		name := guardName(path)
 		out, err := f.exec("powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-			"$r=Get-NetFirewallRule -DisplayName '"+name+"' -ErrorAction SilentlyContinue;"+
-				"if($r -and $r.Enabled -eq 'True' -and $r.Action -eq 'Block' -and $r.Direction -eq 'Outbound'){exit 0}else{exit 1}")
+			verifyScript(name, path))
 		if err != nil {
+			// Exit code 2 means the probe could not evaluate. Report that as
+			// unknown, so a non-administrator session does not get reported as a
+			// confirmed block.
+			if exitCode(err) == 2 {
+				return fmt.Errorf("%w: %s: %s", ErrCannotVerify, path, strings.TrimSpace(string(out)))
+			}
 			return fmt.Errorf("防火墙规则未生效: %s: %s", path, strings.TrimSpace(string(out)))
 		}
 	}
 	return nil
+}
+
+// exitCode extracts a process exit code from the error returned by Run.
+func exitCode(err error) int {
+	var ee interface{ ExitCode() int }
+	if errors.As(err, &ee) {
+		return ee.ExitCode()
+	}
+	return -1
 }
 
 // CountRules returns how many ProcCage-owned rules exist. Used by the residual

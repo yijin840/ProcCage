@@ -26,15 +26,14 @@ const (
 // disagreeing: the headline is always Issue[0], and the rest are named beneath
 // it instead of being overwritten.
 type Issue struct {
-	Kind IssueKind
-	// Title is the short headline for this single issue.
-	Title string
-	// Detail says what to do about it, in one sentence.
-	Detail string
-	// NeedsScript marks the only issue where enabling the extension script is
-	// the fix. Showing that guidance for any other issue sends the user to
-	// reinstall something that already works.
-	NeedsScript bool
+	// The JSON names are part of the frontend contract: the UI reads i.title and
+	// i.detail directly. Without explicit tags the encoder emits Go field names
+	// ("Title"), and every issue renders as an empty line - a failure that no
+	// compile error catches.
+	Kind        IssueKind `json:"kind"`
+	Title       string    `json:"title"`
+	Detail      string    `json:"detail"`
+	NeedsScript bool      `json:"needsScript"`
 }
 
 // Issues builds the ordered problem list from observed facts.

@@ -5,7 +5,6 @@ import (
 
 	"ProcCage/internal/channel"
 	"ProcCage/internal/config"
-	"ProcCage/internal/fallback"
 	"ProcCage/internal/launcher"
 )
 
@@ -21,7 +20,7 @@ func TestRefreshSkipsDuringSwitchButReconcileDoesNot(t *testing.T) {
 		// reconcile touches the firewall even when there is nothing to block, so
 		// a zero App would panic on a nil pointer rather than exercise the guard
 		// this test is about.
-		firewall: fallback.New(),
+		firewall: &fakeFirewall{},
 	}
 
 	a.switching.Store(true)

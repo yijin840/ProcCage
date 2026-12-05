@@ -84,18 +84,22 @@ func (l *Launcher) Start(exePath string, args []string) (*Process, error) {
 		return nil, errors.New("未配置 Hook DLL 路径")
 	}
 
-	cmdline, err := syscall.UTF16PtrFromString(buildCmdline(exePath, args))
+	cmdline := buildCmdline(exePath, args)
+
+	// Least privilege, with no fallback. The application is created under the
+	// interactive shell's token at medium integrity, not under ProcCage's
+	// administrator token. A fallback to plain CreateProcess would silently
+	// launch the target as administrator, which is the outcome this exists to
+	// prevent, so a failure here refuses the launch instead of degrading.
+	handles, err := startAsInteractiveUser(exePath, cmdline)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w（已拒绝启动，不会退回管理员权限运行）", err)
 	}
 
-	si := new(syscall.StartupInfo)
-	si.Cb = uint32(unsafe.Sizeof(*si))
-	pi := new(syscall.ProcessInformation)
-
-	if err := syscall.CreateProcess(nil, cmdline, nil, nil, false,
-		createSuspended, nil, nil, si, pi); err != nil {
-		return nil, fmt.Errorf("启动失败: %w", err)
+	pi := &syscall.ProcessInformation{
+		Process:   syscall.Handle(handles.process),
+		Thread:    syscall.Handle(handles.thread),
+		ProcessId: handles.pid,
 	}
 
 	if err := l.inject(pi); err != nil {

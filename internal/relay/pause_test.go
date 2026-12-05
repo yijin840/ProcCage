@@ -54,8 +54,10 @@ func TestPauseDropsEstablishedConnections(t *testing.T) {
 	clientSide, serverSide := net.Pipe()
 	defer clientSide.Close()
 
-	// Register the server side the way handle() does, then pause.
-	r.track(serverSide)
+	// Register the server side the way the accept gate does, then pause.
+	if !r.admit(serverSide) {
+		t.Fatal("admit rejected before pause")
+	}
 
 	r.Pause()
 
@@ -66,9 +68,9 @@ func TestPauseDropsEstablishedConnections(t *testing.T) {
 		t.Fatal("tracked connection survived Pause")
 	}
 
-	r.connMu.Lock()
+	r.mu.Lock()
 	n := len(r.conns)
-	r.connMu.Unlock()
+	r.mu.Unlock()
 	if n != 0 {
 		t.Fatalf("connection table not cleared: %d entries", n)
 	}

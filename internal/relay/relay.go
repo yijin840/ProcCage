@@ -57,16 +57,21 @@ type Relay struct {
 	upstreamFail atomic.Int64
 	noMapping    atomic.Int64
 
-	// conns tracks live proxied connections so a node switch can drop them.
-	// Old connections are bound to the previous upstream: keeping them open
-	// would let traffic keep leaving through the node the user just replaced,
-	// which contradicts the node shown in the UI.
-	connMu sync.Mutex
+	// mu guards paused and conns together, and that pairing is the point.
+	//
+	// An atomic pause flag plus a separately locked connection set leaves a
+	// window: the accept loop reads paused=false, then Pause() sets the flag and
+	// drains an empty set, then the handler registers its connection - which now
+	// keeps forwarding through the upstream that was just retired. Holding one
+	// lock across "check the gate and register" removes that window, so after
+	// Pause returns there is no live connection and no new one can slip in.
+	mu     sync.Mutex
 	conns  map[net.Conn]struct{}
-	// paused stops accepting new work. The hook keeps redirecting (so nothing
-	// leaks), and every incoming connection is closed immediately, which is the
-	// blocking state a switch or a conflict is reported as.
-	paused atomic.Bool
+	paused bool
+
+	// wg counts handler goroutines so Stop can wait for them before releasing
+	// the shared block they read from.
+	wg sync.WaitGroup
 
 	closeOnce sync.Once
 	done      chan struct{}
@@ -132,8 +137,14 @@ func (r *Relay) Stats() Stats {
 	}
 }
 
-// Stop tears everything down. Readiness is cleared first so a hook that is
-// still running fails closed instead of connecting to a dying listener.
+// Stop tears everything down.
+//
+// The order matters for correctness, not tidiness. Readiness is cleared first so
+// a hook that is still running fails closed instead of connecting to a dying
+// listener. Then the listener closes so no new connection is admitted, all live
+// connections are closed so their handlers unblock, and only after every handler
+// has returned is the shared block released - freeing it while a handler was
+// still reading it would be a use-after-free.
 func (r *Relay) Stop() error {
 	var err error
 	r.closeOnce.Do(func() {
@@ -145,6 +156,22 @@ func (r *Relay) Stop() error {
 			_ = r.dnsConn.Close()
 		}
 		close(r.done)
+
+		// Under the gate lock so no handler can register after the drain.
+		r.mu.Lock()
+		r.paused = true
+		live := make([]net.Conn, 0, len(r.conns))
+		for c := range r.conns {
+			live = append(live, c)
+		}
+		r.conns = map[net.Conn]struct{}{}
+		r.mu.Unlock()
+		for _, c := range live {
+			_ = c.Close()
+		}
+
+		// Wait for handlers to finish before the shared block goes away.
+		r.wg.Wait()
 		r.shared.close()
 	})
 	return err
@@ -161,17 +188,37 @@ func (r *Relay) acceptLoop() {
 			}
 			continue
 		}
-		// A paused relay still accepts the connection: the hook has already
-		// rewritten the destination, so refusing at the listener would leave the
-		// client waiting. Closing it at once shows the client a dead connection
-		// instead of a leak.
-		r.accepted.Add(1)
-		if r.paused.Load() {
+		// The gate and the registration happen under one lock. A paused relay
+		// still accepts (the hook has already rewritten the destination, so
+		// refusing at the listener would leave the client waiting) and closes at
+		// once, which is what the client sees as a dead connection.
+		if !r.admit(c) {
+			r.accepted.Add(1)
 			_ = c.Close()
 			continue
 		}
-		go r.handle(c)
+		r.accepted.Add(1)
+		r.wg.Add(1)
+		go func() {
+			defer r.wg.Done()
+			r.handle(c)
+		}()
 	}
+}
+
+// admit registers a connection for forwarding, or reports that the gate is shut.
+//
+// Check-and-register is one atomic step. Splitting it is what allowed a
+// connection to register microseconds after Pause had already drained the set,
+// and that connection would then keep using the old upstream.
+func (r *Relay) admit(c net.Conn) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.paused {
+		return false
+	}
+	r.conns[c] = struct{}{}
+	return true
 }
 
 // Pause stops forwarding and drops every live proxied connection.
@@ -179,54 +226,46 @@ func (r *Relay) acceptLoop() {
 // Both halves are needed. Closing the listener would make the hook's redirects
 // fail at connect time, but connections already established would keep carrying
 // bytes through the old upstream, and those are exactly the ones that must not
-// survive a node change. It is used before a node switch and while a TUN or
-// system-proxy conflict is in force.
+// survive a node change.
 func (r *Relay) Pause() {
-	r.paused.Store(true)
-	r.closeConns()
-}
-
-// Resume clears the paused flag so new connections are forwarded again. It does
-// not touch existing connections, because there are none left: Pause dropped
-// them and the closed gate rejected everything since.
-func (r *Relay) Resume() { r.paused.Store(false) }
-
-// Paused reports the current gate position.
-func (r *Relay) Paused() bool { return r.paused.Load() }
-
-// closeConns closes every tracked connection and clears the set.
-func (r *Relay) closeConns() {
-	r.connMu.Lock()
+	r.mu.Lock()
+	r.paused = true
 	live := make([]net.Conn, 0, len(r.conns))
 	for c := range r.conns {
 		live = append(live, c)
 	}
 	r.conns = map[net.Conn]struct{}{}
-	r.connMu.Unlock()
+	r.mu.Unlock()
 
 	for _, c := range live {
 		_ = c.Close()
 	}
 }
 
-// track registers a connection pair for later teardown. The key is the client
-// side; the upstream side is closed by the handler's own defer when the client
-// goes away, so only one entry per connection is needed.
-func (r *Relay) track(c net.Conn) {
-	r.connMu.Lock()
-	r.conns[c] = struct{}{}
-	r.connMu.Unlock()
+// Resume clears the paused flag so new connections are forwarded again.
+func (r *Relay) Resume() {
+	r.mu.Lock()
+	r.paused = false
+	r.mu.Unlock()
+}
+
+// Paused reports the current gate position.
+func (r *Relay) Paused() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.paused
 }
 
 func (r *Relay) untrack(c net.Conn) {
-	r.connMu.Lock()
+	r.mu.Lock()
 	delete(r.conns, c)
-	r.connMu.Unlock()
+	r.mu.Unlock()
 }
 
 func (r *Relay) handle(client net.Conn) {
+	// The connection was already registered by admit() under the gate lock;
+	// only the removal is left here.
 	defer client.Close()
-	r.track(client)
 	defer r.untrack(client)
 
 	// The hook rewrote the destination but kept the client socket's own source
@@ -280,10 +319,42 @@ func (r *Relay) handle(client net.Conn) {
 	}
 	r.proxied.Add(1)
 
+	// The upstream side is registered too, so Pause and Stop can close a
+	// connection whose client is still idle: closing only the client would leave
+	// the upstream socket open until the next byte moved.
+	if !r.trackUpstream(client, up) {
+		return
+	}
+	defer r.untrackUpstream(up)
+
 	done := make(chan struct{}, 2)
 	go func() { _, _ = io.Copy(up, client); done <- struct{}{} }()
 	go func() { _, _ = io.Copy(client, up); done <- struct{}{} }()
 	<-done
+}
+
+// trackUpstream registers the upstream side against the client connection so a
+// pause can tear both halves down at once. It reports false when the gate closed
+// during the handshake, in which case the caller must stop: the upstream is
+// already closed and further work would use a dead socket.
+func (r *Relay) trackUpstream(client, up net.Conn) bool {
+	r.mu.Lock()
+	if _, ok := r.conns[client]; !ok {
+		// A pause happened while the handshake was in flight: the client was
+		// closed and removed, so this connection must not start forwarding.
+		r.mu.Unlock()
+		_ = up.Close()
+		return false
+	}
+	r.conns[up] = struct{}{}
+	r.mu.Unlock()
+	return true
+}
+
+func (r *Relay) untrackUpstream(up net.Conn) {
+	r.mu.Lock()
+	delete(r.conns, up)
+	r.mu.Unlock()
 }
 
 func parsePort(s string) (uint16, error) {

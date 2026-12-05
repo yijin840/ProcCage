@@ -78,9 +78,11 @@ func GuardPaths(app config.App, maxDepth int) []string {
 		out = append(out, path)
 	}
 
-	// The main executable is mandatory: an app with no main path has no valid
-	// configuration and must not silently produce an empty rule set.
-	if app.ExePath != "" {
+	// The main executable is included only when it is not a shared tool.
+	// AddApp refuses such a path outright, but this check is the one that matters
+	// for a configuration written by an older build or edited by hand: honouring
+	// it here would create a machine-wide block under the guise of one app.
+	if app.ExePath != "" && !IsSharedTool(app.ExePath) {
 		add(app.ExePath)
 	}
 
