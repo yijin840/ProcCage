@@ -3,7 +3,7 @@ import mark from './assets/mark.svg';
 import {
   GetState, RefreshEgress, GetNodeGroup, SelectNode, ApplyNode, AddApp,
   ScanPreview, RemoveApp, SetConfig, OpenConfigDir, Quit,
-  LaunchApp, StopApp, DiscoveredApps, InspectResiduals, CleanResiduals, PickExe
+  LaunchApp, StopApp, DiscoveredApps, InspectResiduals, CleanResiduals, PickExe, ClearError, ForceQuit
 } from '../wailsjs/go/main/App';
 import { EventsOn, WindowHide } from '../wailsjs/runtime/runtime';
 
@@ -15,7 +15,7 @@ let state = null;
 let view = 'main';
 let overlay = '';
 let busy = '';
-let addDraft = { exePath: '', name: '', scanDir: true, procs: [] };
+let addDraft = { exePath: '', name: '', scanDir: true, procs: [], icon: '' };
 let residual = null;
 let discovered = [];
 
@@ -63,26 +63,98 @@ function render() {
 
 // ---- main ----
 
+// initialized is true once a dedicated entry exists. Before that the home screen
+// is an initialization flow, not a normal dashboard: showing an "exit — unknown"
+// card there would dress up an unconfigured channel as a working one.
+function isInitialized() {
+  return state.channelState !== 'no_entry' && state.channelState !== 'clash_down';
+}
+
 function renderMain() {
   const g = state.guard;
   const apps = state.apps || [];
+  const ready = !!state.channelReady;
+  const initMode = !isInitialized();
 
   const rows = apps.map(a => {
     // One primary action per row: start when stopped, restart when unmanaged or
     // blocked. The action name comes from the backend so the button can never
     // claim something the backend would refuse.
     const label = a.action === 'restart' ? '重启隔离' : '启动';
-    const disabled = busy === a.name ? 'disabled' : '';
+    // Interaction-level disable, bound to the same fact the backend gate uses.
+    // The backend still re-checks; this only stops a click that would be refused.
+    const blocked = !ready || busy === a.name;
+    const title = !ready ? `通道未就绪：${state.launchBlockReason || '无法启动'}` : (a.action === 'restart' ? '重启并进入隔离' : '通过 ProcCage 启动');
     return `<div class="app-row">
       <div class="app-icon">${iconTile(a)}</div>
       <div class="app-main">
         <div class="app-name" title="${esc(a.exePath)}">${esc(a.name)}</div>
         <div class="app-state ${esc(a.state)}">${esc(a.stateText)}</div>
       </div>
-      <button class="row-action ${esc(a.action)}" data-run="${esc(a.name)}" data-action="${esc(a.action)}" ${disabled}>${busy === a.name ? '…' : label}</button>
+      <button class="row-action ${esc(a.action)}" data-run="${esc(a.name)}" data-action="${esc(a.action)}"
+        ${blocked ? 'disabled' : ''} title="${esc(title)}">${busy === a.name ? '…' : label}</button>
       <button class="row-more" data-menu="${esc(a.name)}" aria-label="更多">···</button>
     </div>`;
   }).join('');
+
+  // Issues are rendered as an ordered list. The first is the headline and the
+  // rest follow as secondary lines, so two simultaneous problems are both named
+  // instead of one overwriting the other.
+  const issues = state.issues || [];
+  const issueBlock = issues.length
+    ? `<div class="status-card ${guardClass(g)}">
+         <div class="status-line"><span class="status-dot"></span><span class="status-text">${esc(issues[0].title)}</span></div>
+         <div class="status-sub">${esc(issues[0].detail || '')}</div>
+         ${issues.length > 1 ? `<ul class="issue-list">${issues.slice(1).map(i => `<li>${esc(i.title)}：${esc(i.detail || '')}</li>`).join('')}</ul>` : ''}
+       </div>`
+    : `<div class="status-card ${guardClass(g)}">
+         <div class="status-line"><span class="status-dot"></span><span class="status-text">${esc(state.guardText)}</span></div>
+         <div class="status-sub">${esc(state.channelDetail || '')}</div>
+       </div>`;
+
+  // Not configured yet: one initialization card carries the script copy, the
+  // merge/refresh/restore steps and the connection settings. The node picker is
+  // deliberately not offered here: there is nothing to pick from.
+  const initCard = `<div class="init-card">
+    <div class="init-head"><span class="init-badge">初始化</span><span class="init-title">配置专用通道</span></div>
+    <div class="init-body">ProcCage 使用独立的专用入口，与你的日常 7897 端口完全隔离。需要先在 Clash Verge 里启用扩展脚本。</div>
+    <div class="init-actions">
+      <button class="btn primary" data-act="copy-script">一键复制脚本</button>
+      <button class="btn" data-act="open-connect">连接设置</button>
+    </div>
+    <details class="fold" open>
+      <summary>合并 / 生效 / 恢复说明</summary>
+      <div class="steps">
+        <div class="step"><b>合并</b>：Clash Verge → 设置 → 全局扩展脚本，把 ProcCage 片段加入你已有的脚本，保留原有内容。</div>
+        <div class="step"><b>生效</b>：保存后到「订阅」刷新或重新应用，使 <code>ProcCage-Node</code> 组与 <code>7898</code> 端口建立。</div>
+        <div class="step"><b>恢复</b>：只删除 ProcCage 片段并再次刷新；也可运行发行目录的 <code>recover-proccage.cmd</code>。</div>
+      </div>
+    </details>
+  </div>`;
+
+  // Normal operation: node and exit share one card, because they describe the
+  // same thing (which channel is in use and where it exits).
+  const channelCard = `<div class="channel-card">
+    <div class="ch-head">
+      <span class="ch-title">专用通道</span>
+      <span class="ch-port">${state.nodePort ? ':' + state.nodePort : '未建立'}</span>
+      <button class="link-btn" data-act="open-nodes">切换节点</button>
+    </div>
+    <div class="ch-node">
+      <span class="ch-label">节点</span>
+      <span class="ch-value ${state.nodeSelected ? '' : 'muted'}">${esc(state.nodeSelected || '未选择')}</span>
+    </div>
+    <div class="ch-exit" data-act="open-egress">
+      <div class="ch-exit-top">
+        <span class="ch-label">出口</span>
+        <span class="ch-ip ${state.egress.stale ? 'stale' : ''}">${esc(state.egress.ip || '未知')}</span>
+        ${state.egress.stale ? '<span class="tag-stale">过期</span>' : ''}
+        <span class="ch-region">${esc(state.egress.region || '—')}</span>
+        <button class="icon-btn" data-act="refresh-egress" title="刷新出口">↻</button>
+      </div>
+      <div class="ch-meta">${esc(egressLine(state.egress))}</div>
+    </div>
+  </div>`;
 
   app.innerHTML = `
     <div class="view active">
@@ -94,33 +166,8 @@ function renderMain() {
         </div>
       </div>
 
-      <div class="status-card ${guardClass(g)}">
-        <div class="status-line"><span class="status-dot"></span><span class="status-text">${esc(state.guardText)}</span></div>
-        <div class="status-sub">${esc(state.channelDetail || '')}</div>
-      </div>
-
-      <div class="node-card">
-        <div class="node-head">
-          <span class="node-title">专用节点</span>
-          <span class="node-port">${state.nodePort ? ':' + state.nodePort : '未建立'}</span>
-          <button class="link-btn" data-act="open-nodes">${state.nodeSelected ? '切换' : '选择节点'}</button>
-        </div>
-        <div class="node-value ${state.nodeSelected ? '' : 'muted'}">${esc(state.nodeSelected || '未选择节点')}</div>
-        ${state.needsScript ? `<button class="hint-btn" data-act="open-nodes">需要启用扩展脚本 · 查看说明</button>` : ''}
-      </div>
-
-      <div class="egress-card" data-act="open-egress">
-        <div class="egress-head">
-          <span class="egress-title">出口</span>
-          <span class="egress-flag">${esc(state.egress.region || '—')}</span>
-          <button class="icon-btn" data-act="refresh-egress" title="刷新">↻</button>
-        </div>
-        <div class="egress-ip">
-          <span class="${state.egress.stale ? 'stale' : ''}">${esc(state.egress.ip || '未知')}</span>
-          ${state.egress.stale ? '<span class="tag-stale">过期</span>' : ''}
-        </div>
-        <div class="egress-meta">${esc(egressLine(state.egress))}</div>
-      </div>
+      ${issueBlock}
+      ${initMode ? initCard : channelCard}
 
       <div class="list-card">
         <div class="list-head">
@@ -139,6 +186,8 @@ function renderMain() {
         <button class="foot-btn quit" data-act="quit">退出</button>
       </div>
 
+      ${state.migrationNote ? `<div class="note-bar">${esc(state.migrationNote)}</div>` : ''}
+      ${state.guardErrorText ? `<div class="err-bar">${esc(state.guardErrorText)}</div>` : ''}
       ${state.lastError ? `<div class="err-bar">${esc(state.lastError)}</div>` : ''}
     </div>`;
 }
@@ -251,12 +300,17 @@ function renderConnectSheet() {
 // ---- add ----
 
 function renderAdd() {
+  // Discovery only reuses the existing scan; it recognises a fixed set of
+  // applications and does not walk the whole machine.
   const list = discovered.length
-    ? discovered.map(d => `<button class="pick-row" data-pick="${esc(d.exePath)}" data-pick-name="${esc(d.name)}">
-        <span class="pick-name">${esc(d.name)}</span>
-        <span class="pick-path">${esc(d.exePath)}</span>
+    ? discovered.map(d => `<button class="pick-row${addDraft.exePath === d.exePath ? ' selected' : ''}" data-pick="${esc(d.exePath)}" data-pick-name="${esc(d.name)}">
+        <span class="pick-icon">${d.icon ? `<img src="${d.icon}" alt=""/>` : esc((d.name || '?').charAt(0).toUpperCase())}</span>
+        <span class="pick-main">
+          <span class="pick-name">${esc(d.name)}</span>
+          <span class="pick-path" title="${esc(d.exePath)}">${esc(d.exePath)}</span>
+        </span>
       </button>`).join('')
-    : '<div class="sheet-empty">未发现正在运行的可识别应用</div>';
+    : '<div class="sheet-empty">未发现正在运行的可识别应用，请用下方按钮手动选择 .exe</div>';
 
   const procs = addDraft.procs.map(p => `<div class="proc-item">${esc(p)}</div>`).join('');
 
@@ -266,18 +320,20 @@ function renderAdd() {
         <button class="back" data-act="back">←</button><span>添加应用</span>
         <button class="window-close" data-act="hide">×</button>
       </div>
+
       <div class="card">
         <div class="card-title">从正在运行的应用选择</div>
         <div class="pick-list">${list}</div>
         <button class="btn" data-act="pick">手动选择 .exe</button>
       </div>
+
       ${addDraft.exePath ? `<div class="card">
         <div class="card-title">已选择</div>
         <div class="chosen">
-          <div class="chosen-icon">${addDraft.name ? esc(addDraft.name.charAt(0).toUpperCase()) : '?'}</div>
+          <span class="pick-icon">${addDraft.icon ? `<img src="${addDraft.icon}" alt=""/>` : esc((addDraft.name || '?').charAt(0).toUpperCase())}</span>
           <div class="chosen-main">
             <div class="chosen-name">${esc(addDraft.name)}</div>
-            <div class="chosen-path">${esc(addDraft.exePath)}</div>
+            <details class="fold inline"><summary>查看路径</summary><div class="chosen-path">${esc(addDraft.exePath)}</div></details>
           </div>
         </div>
         <label class="switch-row"><span>扫描同目录专属子进程</span>
@@ -290,6 +346,7 @@ function renderAdd() {
         </details>
         <div class="sheet-note">添加仅保存配置，不会自动启动该应用。</div>
       </div>` : ''}
+
       <div class="sheet-actions">
         <button class="btn" data-act="back">取消</button>
         <button class="btn primary" data-act="confirm-add" ${addDraft.exePath ? '' : 'disabled'}>确认添加</button>
@@ -302,40 +359,42 @@ function renderAdd() {
 function renderSettings() {
   const res = residual;
   app.innerHTML = `
-    <div class="view active scroll-page">
+    <div class="view active settings-view">
       <div class="page-head">
         <button class="back" data-act="back">←</button><span>设置</span>
         <button class="window-close" data-act="hide">×</button>
       </div>
 
-      <div class="card tight">
-        <label class="switch-row"><span>开机自动启动</span>
-          <input type="checkbox" id="autoStart" ${state.silentStart ? 'checked' : ''}/>
-        </label>
-        <div class="row-btn">
-          <span>Clash 连接方式</span>
-          <button class="btn small" data-act="open-connect">${state.connectMode === 'manual' ? '手动配置' : '自动识别'}</button>
-        </div>
-      </div>
-
-      <div class="card tight">
-        <div class="card-title">维护</div>
-        <div class="row-btn">
-          <div>
-            <div>清理系统残留</div>
-            <div class="sub">${res ? `防火墙规则 ${res.ruleCount} 条 · 开机任务${res.taskFound ? '存在' : '无'}` : '先检查再清理'}</div>
+      <div class="settings-body">
+        <div class="card tight">
+          <label class="switch-row"><span>开机自动启动</span>
+            <input type="checkbox" id="autoStart" ${state.silentStart ? 'checked' : ''}/>
+          </label>
+          <div class="row-btn">
+            <span>Clash 连接方式</span>
+            <button class="btn small" data-act="open-connect">${state.connectMode === 'manual' ? '手动配置' : '自动识别'}</button>
           </div>
-          <button class="btn small" data-act="inspect-residual">${res ? '清理' : '检查'}</button>
         </div>
+
+        <div class="card tight">
+          <div class="card-title">维护</div>
+          <div class="row-btn">
+            <div>
+              <div>清理系统残留</div>
+              <div class="sub">${res ? `防火墙规则 ${res.ruleCount} 条 · 开机任务${res.taskFound ? '存在' : '无'}` : '先检查受管进程，再二次确认'}</div>
+            </div>
+            <button class="btn small" data-act="inspect-residual">${res ? '清理' : '检查'}</button>
+          </div>
+        </div>
+
+        ${state.lastError ? `<div class="err-bar">${esc(state.lastError)}</div>` : ''}
       </div>
 
-      <div class="card tight">
+      <div class="settings-foot">
         <div class="kv"><span class="k">版本</span><span class="v">${esc(state.version || '1.0.0')}</span></div>
         <div class="kv"><span class="k">项目主页</span><span class="v link" data-act="open-github">GitHub</span></div>
         <div class="kv"><span class="k">配置文件</span><span class="v link" data-act="open-dir">打开目录</span></div>
       </div>
-
-      ${state.lastError ? `<div class="err-bar">${esc(state.lastError)}</div>` : ''}
     </div>`;
 
   if (res) {
@@ -363,15 +422,17 @@ function bindEvents() {
       if (ev) ev.stopPropagation();
       switch (act) {
         case 'hide': WindowHide(); break;
-        case 'back': view = 'main'; overlay = ''; render(); break;
-        case 'settings': view = 'settings'; residual = null; render(); break;
+        // Leaving a page drops the transient error: it described what the user
+        // tried there, and carrying it elsewhere reads as a new failure.
+        case 'back': await ClearError(); state = await GetState(); view = 'main'; overlay = ''; render(); break;
+        case 'settings': await ClearError(); state = await GetState(); view = 'settings'; residual = null; render(); break;
         case 'add':
           view = 'add';
           addDraft = { exePath: '', name: '', scanDir: true, procs: [] };
           discovered = await DiscoveredApps() || [];
           render();
           break;
-        case 'quit': await Quit(); break;
+        case 'quit': await doQuit(); break;
         case 'refresh-egress':
           busy = 'egress'; render();
           state = await RefreshEgress();
@@ -444,6 +505,8 @@ function bindEvents() {
     el.addEventListener('click', async () => {
       addDraft.exePath = el.dataset.pick;
       addDraft.name = el.dataset.pickName;
+      const hit = discovered.find(d => d.exePath === el.dataset.pick);
+      addDraft.icon = hit && hit.icon ? hit.icon : '';
       addDraft.procs = await ScanPreview(addDraft.exePath, true) || [];
       render();
     });
@@ -512,6 +575,23 @@ async function doAdd() {
   busy = 'add'; render();
   state = await AddApp(addDraft.name, addDraft.exePath, addDraft.scanDir);
   busy = ''; view = 'main'; render();
+}
+
+// doQuit honours the backend refusal. When managed applications are still
+// running the backend declines and keeps the guard rules, so the user is asked
+// to confirm an explicit override rather than the app exiting silently.
+async function doQuit() {
+  try {
+    await Quit();
+  } catch (e) {
+    const reason = String(e && e.message ? e.message : e);
+    state = await GetState();
+    state.lastError = reason;
+    render();
+    if (window.confirm(`${reason}\n\n仍要强制退出吗？（防火墙规则会保留）`)) {
+      await ForceQuit();
+    }
+  }
 }
 
 async function doClean() {

@@ -1,5 +1,14 @@
+//go:build proccage_verify
+
 // Stage 4 verification: exercises the production packages from the command
 // line against the real machine state, without any GUI.
+//
+// The proccage_verify build tag is required because it enables
+// relay.MapDestination, the only way a non-injected process can register a
+// destination mapping. That method is excluded from normal builds so it does not
+// become part of the shipped API. Run it as:
+//
+//	go run -tags proccage_verify ./tools/poc/stage4verify
 //
 // Each check prints a PASS/FAIL line with the concrete observation behind it, so
 // the result can be re-derived from the transcript rather than trusted.

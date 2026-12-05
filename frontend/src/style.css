@@ -316,3 +316,96 @@ html { scrollbar-width: thin; scrollbar-color: #333c46 transparent; }
   border-radius: 8px; font-size: 10.5px; line-height: 1.45;
   max-height: 66px; overflow-y: auto; overflow-wrap: anywhere;
 }
+/* ---- ordered issue list ----
+   Secondary issues are listed under the headline instead of replacing it, which
+   is what keeps a TUN conflict and a missing entry from contradicting each
+   other. */
+.issue-list { margin: 6px 0 0 14px; padding: 0; display: flex; flex-direction: column; gap: 3px; }
+.issue-list li { font-size: 10px; color: #8b97a5; line-height: 1.45; }
+.status-card.warn .issue-list li { color: #b9a072; }
+.status-card.bad .issue-list li { color: #c08a8a; }
+
+/* ---- initialization card ----
+   Shown instead of the channel card until a dedicated entry exists. It carries
+   the script, the steps and the connection settings in one place, so the user is
+   not offered a node picker for a channel that does not exist yet. */
+.init-card {
+  flex: none; display: flex; flex-direction: column; gap: 8px;
+  background: #1b222a; border: 1px solid #2f3945; border-radius: 12px; padding: 11px 12px;
+}
+.init-head { display: flex; align-items: center; gap: 7px; }
+.init-badge {
+  font-size: 9px; padding: 2px 6px; border-radius: 4px;
+  background: #2c5c46; color: #b9e8d3; font-weight: 600;
+}
+.init-title { font-size: 13px; font-weight: 600; }
+.init-body { font-size: 10.5px; color: #8b97a5; line-height: 1.5; }
+.init-actions { display: flex; gap: 7px; }
+.init-actions .btn { flex: 1; }
+
+/* ---- merged channel card ----
+   Node and exit describe one thing (which channel is in use and where it
+   leaves), so they share a card instead of stacking two. */
+.channel-card {
+  flex: none; background: #1e242c; border: 1px solid #2a313a; border-radius: 12px;
+  padding: 9px 12px; display: flex; flex-direction: column; gap: 6px;
+}
+.ch-head { display: flex; align-items: center; gap: 7px; }
+.ch-title { font-size: 11px; color: #93a1af; }
+.ch-port { font-size: 10px; color: #6b7785; font-variant-numeric: tabular-nums; }
+.ch-node { display: flex; align-items: baseline; gap: 7px; }
+.ch-label { font-size: 10px; color: #7b8794; flex: none; width: 24px; }
+.ch-value { font-size: 12.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ch-value.muted { color: #6b7785; font-weight: 400; }
+.ch-exit {
+  border-top: 1px solid #262e37; padding-top: 6px; margin-top: 1px;
+  cursor: pointer; display: flex; flex-direction: column; gap: 2px;
+}
+.ch-exit:hover { border-top-color: #35404c; }
+.ch-exit-top { display: flex; align-items: center; gap: 7px; }
+.ch-ip { font-size: 12.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.ch-ip.stale { color: #c9a86a; }
+.ch-region { font-size: 10px; color: #65dbab; margin-left: auto; }
+.ch-meta { font-size: 10px; color: #7f938b; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---- add page ---- */
+/* The pick row shows a real icon and a clear selected border, so which row is
+   currently chosen is unambiguous. */
+.pick-row {
+  display: flex; align-items: center; gap: 9px; text-align: left;
+  padding: 7px 8px; border: 1px solid transparent; border-radius: 8px;
+  background: transparent; color: #dbe4ec; cursor: pointer; width: 100%;
+}
+.pick-row:hover { background: #242c35; border-color: #333c46; }
+.pick-row.selected { background: #1f2f2a; border-color: #2c5c46; }
+.pick-icon {
+  width: 24px; height: 24px; border-radius: 6px; flex: none;
+  background: #262e37; display: grid; place-items: center;
+  font-size: 12px; font-weight: 700; color: #9aa7b4; overflow: hidden;
+}
+.pick-icon img { width: 24px; height: 24px; object-fit: contain; display: block; }
+.pick-main { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1 1 auto; }
+.pick-name { font-size: 12px; }
+.pick-path { font-size: 9.5px; color: #7f8b98; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fold.inline { border-top: 0; padding-top: 0; }
+.fold.inline summary { font-size: 9.5px; color: #7fb3a0; }
+.fold.inline .chosen-path { margin-top: 3px; font-size: 9.5px; color: #8b97a5; word-break: break-all; }
+
+/* ---- settings: flex column so the footer sits at the bottom without a gap ---- */
+.settings-view { display: flex; flex-direction: column; gap: 9px; height: 100%; overflow: hidden; }
+.settings-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 9px; padding-right: 2px; }
+.settings-foot {
+  flex: none; display: flex; flex-direction: column; gap: 6px;
+  border-top: 1px solid #2a313a; padding-top: 8px;
+}
+.settings-foot .kv { display: flex; justify-content: space-between; font-size: 11px; }
+.settings-foot .k { color: #7b8794; }
+.settings-foot .v { color: #b3bec9; }
+.settings-foot .v.link { color: #7fb3a0; cursor: pointer; }
+
+/* A completed migration is information, not a failure: it gets its own neutral
+   treatment so it is not mistaken for an error. */
+.note-bar {
+  flex: none; background: #1f2a33; border: 1px solid #2f4152; color: #9dbccd;
+  padding: 7px 10px; border-radius: 8px; font-size: 10.5px; line-height: 1.45;
+}

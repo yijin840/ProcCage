@@ -10,9 +10,13 @@ export function ApplyState(arg1:string):Promise<void>;
 
 export function CleanResiduals():Promise<main.ViewState>;
 
+export function ClearError():Promise<main.ViewState>;
+
 export function ConfigPath():Promise<string>;
 
 export function DiscoveredApps():Promise<Array<main.AppView>>;
+
+export function ForceQuit():Promise<void>;
 
 export function GetNodeGroup():Promise<main.ViewState>;
 

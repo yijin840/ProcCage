@@ -1,3 +1,26 @@
+export namespace channel {
+	
+	export class Issue {
+	    Kind: string;
+	    Title: string;
+	    Detail: string;
+	    NeedsScript: boolean;
+	
+	    static createFrom(source: any = {}) {
+	        return new Issue(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.Kind = source["Kind"];
+	        this.Title = source["Title"];
+	        this.Detail = source["Detail"];
+	        this.NeedsScript = source["NeedsScript"];
+	    }
+	}
+
+}
+
 export namespace main {
 	
 	export class AppView {
@@ -83,6 +106,10 @@ export namespace main {
 	    channelTitle: string;
 	    channelDetail: string;
 	    needsScript: boolean;
+	    issues: channel.Issue[];
+	    channelReady: boolean;
+	    launchBlockReason: string;
+	    guardErrorText: string;
 	    nodeSelected: string;
 	    nodePending: string;
 	    nodeMembers: string[];
@@ -102,6 +129,7 @@ export namespace main {
 	    lastError: string;
 	    silentStart: boolean;
 	    version: string;
+	    migrationNote: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new ViewState(source);
@@ -115,6 +143,10 @@ export namespace main {
 	        this.channelTitle = source["channelTitle"];
 	        this.channelDetail = source["channelDetail"];
 	        this.needsScript = source["needsScript"];
+	        this.issues = this.convertValues(source["issues"], channel.Issue);
+	        this.channelReady = source["channelReady"];
+	        this.launchBlockReason = source["launchBlockReason"];
+	        this.guardErrorText = source["guardErrorText"];
 	        this.nodeSelected = source["nodeSelected"];
 	        this.nodePending = source["nodePending"];
 	        this.nodeMembers = source["nodeMembers"];
@@ -134,6 +166,7 @@ export namespace main {
 	        this.lastError = source["lastError"];
 	        this.silentStart = source["silentStart"];
 	        this.version = source["version"];
+	        this.migrationNote = source["migrationNote"];
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {
