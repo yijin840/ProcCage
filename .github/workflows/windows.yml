@@ -72,15 +72,28 @@ jobs:
         shell: pwsh
         run: ./native/build-hook.ps1 -CC "C:\msys64\mingw64\bin\gcc.exe" -OutDir "build/bin/bin"
 
+      # The recovery scripts are the only way to remove ProcCage's firewall
+      # rules when the UI cannot start, so they must be in the release directory.
+      # They are staged rather than committed there because build/bin is ignored
+      # and cleared by wails build.
+      - name: Stage recovery scripts
+        shell: pwsh
+        run: ./scripts/stage-recovery.ps1 -OutDir "build/bin"
+
       - name: Verify release artifacts
         shell: pwsh
         run: |
-          $exe = "build/bin/ProcCage.exe"
-          $dll = "build/bin/bin/hook64.dll"
-          if (-not (Test-Path $exe)) { throw "missing $exe" }
-          if (-not (Test-Path $dll)) { throw "missing $dll" }
+          $required = @(
+            "build/bin/ProcCage.exe",
+            "build/bin/bin/hook64.dll",
+            "build/bin/recover-proccage.ps1",
+            "build/bin/recover-proccage.cmd"
+          )
+          foreach ($f in $required) {
+            if (-not (Test-Path $f)) { throw "missing $f" }
+          }
           Write-Host "Artifacts present:"
-          Get-Item $exe, $dll | Format-Table Name, Length
+          Get-Item $required | Format-Table Name, Length
 
       - uses: actions/upload-artifact@v4
         with:
@@ -88,4 +101,6 @@ jobs:
           path: |
             build/bin/ProcCage.exe
             build/bin/bin/hook64.dll
+            build/bin/recover-proccage.ps1
+            build/bin/recover-proccage.cmd
           if-no-files-found: error

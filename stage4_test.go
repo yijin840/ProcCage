@@ -127,17 +127,23 @@ func TestHostedAppIsBlockedNotIsolatedDuringConflict(t *testing.T) {
 	}
 }
 
-// The recovery scripts must ship next to the executable: they are the only way
-// out when the UI cannot start.
-func TestRecoveryScriptsExist(t *testing.T) {
+// The recovery scripts must exist in the source tree, because that is the copy
+// under version control. build/bin is a build output directory: wails build
+// clears it and .gitignore excludes it, so a script living only there is lost on
+// the next clean build (and was, before this check was written).
+func TestRecoveryScriptsAreVersionControlled(t *testing.T) {
 	root, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"recover-proccage.ps1", "recover-proccage.cmd"} {
-		p := filepath.Join(root, "build", "bin", name)
-		if _, err := os.Stat(p); err != nil {
-			t.Fatalf("missing recovery entry point %s: %v", name, err)
+		src := filepath.Join(root, "scripts", name)
+		if _, err := os.Stat(src); err != nil {
+			t.Fatalf("missing recovery script source %s: %v", name, err)
 		}
+	}
+	// The staging step is what places them next to the executable.
+	if _, err := os.Stat(filepath.Join(root, "scripts", "stage-recovery.ps1")); err != nil {
+		t.Fatalf("missing staging script: %v", err)
 	}
 }
