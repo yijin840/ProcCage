@@ -107,12 +107,17 @@ cd ..
 # 2. 编译 hook64.dll（产物到 build/bin/bin）
 .\native\build-hook.ps1 -CC "C:\msys64\mingw64\bin\gcc.exe"
 
-# 3. 校验
+# 3. 把恢复脚本复制到发行目录（build/bin 被 .gitignore 排除且会被 wails 清空）
+.\scripts\stage-recovery.ps1 -OutDir "build/bin"
+
+# 4. 校验
 go vet $(go list ./... | grep -v 'tools/poc')
 go test -race -timeout 30s ./...
 
-# 4. 打包
+# 5. 打包。wails build 会清空 build/bin，因此打包后要重跑第 2、3 步
 wails build
+.\native\build-hook.ps1 -CC "C:\msys64\mingw64\bin\gcc.exe"
+.\scripts\stage-recovery.ps1 -OutDir "build/bin"
 ```
 
 产物齐全时 `build/bin/` 下应有：
@@ -213,6 +218,7 @@ PROCCAGE_TEST_SOCKS_PORT=7897 go test -count=1 -run TestLiveProxyEgress -v ./int
 ├── internal/tray/         原生 Windows 托盘（三项菜单）
 ├── internal/winexec/      后台系统命令
 ├── native/                Hook DLL 源码与 MinHook
+├── scripts/               独立恢复脚本源（构建时复制到发行目录）
 ├── tools/poc/             独立测试辅助程序（不随发布分发）
 └── build/                 图标、构建资源与独立恢复脚本
 ```
