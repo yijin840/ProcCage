@@ -130,7 +130,16 @@ func TestHostedAppShowsBlockedWhenGuardBlocking(t *testing.T) {
 	if len(views) != 1 || views[0].State != AppBlocked {
 		t.Fatalf("want blocked, got %+v", views)
 	}
-	if views[0].Action != "restart" {
-		t.Fatalf("blocked app should offer restart, got %q", views[0].Action)
+	// Contract change: a hosted application now offers "open", never "restart".
+	// "restart" on a running, protected application invited a click that closed
+	// and relaunched the user's work for no benefit, and on a blocked one it
+	// would not fix the channel that is actually down. The action is to bring
+	// the window forward; closing is available through the row menu, where it is
+	// also guarded by the no-force-kill rule.
+	if views[0].Action != "open" {
+		t.Fatalf("a hosted app must offer open, got %q", views[0].Action)
+	}
+	if views[0].Action == "restart" {
+		t.Fatal("hosted apps must never be offered restart")
 	}
 }

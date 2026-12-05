@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"ProcCage/internal/config"
-	"ProcCage/internal/fallback"
 	"ProcCage/internal/launcher"
 )
 
@@ -16,7 +15,7 @@ func TestQuitRefusesWhileManagedAppIsHosted(t *testing.T) {
 	a := &App{
 		cfg:      &config.AppConfig{Apps: []config.App{}},
 		managed:  map[string]*launcher.Process{"app": {}},
-		firewall: fallback.New(),
+		firewall: &fakeFirewall{},
 		stopCh:   make(chan struct{}),
 	}
 
@@ -42,7 +41,7 @@ func TestTrayQuitUsesTheSameGuard(t *testing.T) {
 	a := &App{
 		cfg:      &config.AppConfig{Apps: []config.App{}},
 		managed:  map[string]*launcher.Process{"app": {}},
-		firewall: fallback.New(),
+		firewall: &fakeFirewall{},
 		stopCh:   make(chan struct{}),
 	}
 	// requestQuitFromTray must not panic with a nil context and must leave the
@@ -63,7 +62,7 @@ func TestShutdownAllowedWhenNothingHosted(t *testing.T) {
 	a := &App{
 		cfg:      &config.AppConfig{Apps: []config.App{}},
 		managed:  map[string]*launcher.Process{},
-		firewall: fallback.New(),
+		firewall: &fakeFirewall{},
 		stopCh:   make(chan struct{}),
 	}
 	if err := a.Quit(); err != nil {

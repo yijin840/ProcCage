@@ -1,10 +1,10 @@
 export namespace channel {
 	
 	export class Issue {
-	    Kind: string;
-	    Title: string;
-	    Detail: string;
-	    NeedsScript: boolean;
+	    kind: string;
+	    title: string;
+	    detail: string;
+	    needsScript: boolean;
 	
 	    static createFrom(source: any = {}) {
 	        return new Issue(source);
@@ -12,10 +12,10 @@ export namespace channel {
 	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
-	        this.Kind = source["Kind"];
-	        this.Title = source["Title"];
-	        this.Detail = source["Detail"];
-	        this.NeedsScript = source["NeedsScript"];
+	        this.kind = source["kind"];
+	        this.title = source["title"];
+	        this.detail = source["detail"];
+	        this.needsScript = source["needsScript"];
 	    }
 	}
 
@@ -87,6 +87,8 @@ export namespace main {
 	    ruleCount: number;
 	    taskFound: boolean;
 	    managed: string[];
+	    livePaths: string[];
+	    blocked: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new ResidualReport(source);
@@ -97,6 +99,8 @@ export namespace main {
 	        this.ruleCount = source["ruleCount"];
 	        this.taskFound = source["taskFound"];
 	        this.managed = source["managed"];
+	        this.livePaths = source["livePaths"];
+	        this.blocked = source["blocked"];
 	    }
 	}
 	export class ViewState {
@@ -108,6 +112,7 @@ export namespace main {
 	    needsScript: boolean;
 	    issues: channel.Issue[];
 	    channelReady: boolean;
+	    routingEvidence: string;
 	    launchBlockReason: string;
 	    guardErrorText: string;
 	    nodeSelected: string;
@@ -145,6 +150,7 @@ export namespace main {
 	        this.needsScript = source["needsScript"];
 	        this.issues = this.convertValues(source["issues"], channel.Issue);
 	        this.channelReady = source["channelReady"];
+	        this.routingEvidence = source["routingEvidence"];
 	        this.launchBlockReason = source["launchBlockReason"];
 	        this.guardErrorText = source["guardErrorText"];
 	        this.nodeSelected = source["nodeSelected"];

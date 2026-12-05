@@ -39,7 +39,28 @@ ProcCage 只做三件事，且不做第四件：
 | 上游不可用时闭锁 | 同上第 3 项 | `proxied=0 upstreamFail=1`，客户端连接被强制关闭，无直连 |
 | 五态互斥 | 同上第 4 项 + `internal/channel` 单测 | 仅 `ready` 为可用；未选节点时 `needsScript=false` |
 
-### 2.3 状态契约与门禁（代码级）
+### 2.3 P0 整改后的门禁与生命周期（代码级）
+
+| 项 | 状态 | 依据 |
+| --- | --- | --- |
+| 先判定后放行、单一放行决策 | 代码实现完成 + 自动化测试通过 | reconcile 顺序 + TestUnverifiableFirewallKeepsTheGateShut |
+| 健康刷新不断连 | 代码实现完成 + 自动化测试通过 | gateOpen 仅在变化时动作 + TestReconcileDoesNotFlapTheGateWhenStateIsStable |
+| 防火墙 ActiveStore / 路径 / profile 三重核验 | 代码实现完成 + 自动化测试通过（命令构造） | verifyScript + 三条 probe 测试 |
+| 无法确认时报异常而非"已阻断" | 代码实现完成 + 自动化测试通过 | decideGuardState + TestFirewallCannotVerifyIsGuardErrorNotBlocking |
+| 节点切换：暂停→切换→回读→验出口→固化→恢复 | 代码实现完成（端到端待实机） | ApplyNode |
+| 专用端口不得与普通代理端口重合 | 代码实现完成 | channelTarget / nodePortConflict + ReservedPorts |
+| 路由证据（listener / chains） | 代码实现完成（需真实 Clash 验证） | VerifyDedicatedRouting |
+| 停止 / 移除不强杀 | 代码实现完成 | RequestGracefulStop + StopApp / RemoveApp |
+| 退出不可绕过进程存活检查 | 代码实现完成 + 自动化测试通过 | ForceQuit + TestQuitRefusesWhileManagedAppIsHosted |
+| 残留清理保守拒绝 | 代码实现完成 + 自动化测试通过 | InspectResiduals.Blocked + 三条拒绝测试 |
+| 恢复脚本 ShouldProcess 与门禁 | 代码实现完成 + 真实环境验证通过（本地实测） | -WhatIf 前后规则数不变；损坏配置 -Yes 退出码 3 |
+| 共享工具主路径与子路径均排除 | 代码实现完成 + 自动化测试通过 | GuardPaths + TestGuardPathsSkipsSharedMainExecutable |
+| 配置损坏进入异常态、不删规则 | 代码实现完成 + 自动化测试通过 | TestBrokenConfigRefusesLaunchAndKeepsRules |
+| 迁移继承 Processes / ScanDir、运行中延后 | 代码实现完成 + 自动化测试通过 | 两条迁移测试 |
+| 中继 Pause 与连接登记同锁、Stop 等待协程 | 代码实现完成 + 自动化测试通过（-race） | 两条并发测试 |
+| 最小权限启动 | 代码实现完成（**待负责人管理员实机验收**） | startAsInteractiveUser + CreateProcessWithTokenW |
+
+### 2.4 状态契约与门禁（代码级）
 
 | 项 | 状态 | 依据 |
 | --- | --- | --- |
@@ -51,7 +72,7 @@ ProcCage 只做三件事，且不做第四件：
 
 以上均为**代码与测试层面**，未在管理员实机环境验证规则落地效果。
 
-### 2.4 单元与竞态
+### 2.5 单元与竞态
 
 `go vet` 与 `go test -race -timeout 30s ./...` 全绿，共覆盖 11 个包。重点用例：
 

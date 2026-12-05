@@ -119,3 +119,20 @@ func TestGuardPathsIgnoresOutsidePaths(t *testing.T) {
 		}
 	}
 }
+// A shared interpreter configured as the main executable must not produce a
+// rule. AddApp refuses it, but a hand-edited or older config can still name it,
+// and blocking node.exe by path would cut every program using that copy.
+func TestGuardPathsSkipsSharedMainExecutable(t *testing.T) {
+	dir := t.TempDir()
+	node := filepath.Join(dir, "node.exe")
+	touch(t, node)
+
+	paths := GuardPaths(config.App{
+		ExePath:   node,
+		Processes: []string{"node.exe"},
+	}, 3)
+
+	if len(paths) != 0 {
+		t.Fatalf("shared interpreter produced guard rules: %v", paths)
+	}
+}

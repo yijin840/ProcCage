@@ -26,11 +26,36 @@ func TestManagedPathsIncludesScannedHelpers(t *testing.T) {
 	}
 }
 
-func TestApplyStateDoesNotStartAfterQuit(t *testing.T) {
-	app := &App{}
+// Contract change: ApplyState was a public method that started the relay and
+// installed guard rules directly, bypassing the unified gate. It has been
+// deleted rather than kept alongside the gate, because a second path that can
+// open the network on its own is exactly the bypass PC-01 forbids.
+//
+// The behaviour this test guards is unchanged in substance: nothing may reopen
+// the channel after shutdown. It is now asserted through the remaining entry
+// point, reconcile, which must not start a relay once closing is set.
+func TestReconcileDoesNotStartAfterQuit(t *testing.T) {
+	app := &App{
+		cfg:      &config.AppConfig{Apps: []config.App{}},
+		firewall: &fakeFirewall{},
+		managed:  map[string]*launcher.Process{},
+		stopCh:   make(chan struct{}),
+	}
 	app.closing.Store(true)
-	if err := app.ApplyState("online"); err == nil {
-		t.Fatal("rule update accepted after shutdown")
+
+	// The guard must be real, not incidental: startRelay is the one place that
+	// opens the listener, so it is asserted directly rather than hoping the
+	// absence of a dedicated port hides the problem.
+	if err := app.startRelay(); err == nil {
+		t.Fatal("startRelay accepted a call after shutdown")
+	}
+	if app.relay != nil {
+		t.Fatal("a relay was created after shutdown")
+	}
+
+	app.reconcile()
+	if app.relay != nil {
+		t.Fatal("reconcile started a relay after shutdown")
 	}
 }
 

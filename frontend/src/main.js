@@ -3,7 +3,7 @@ import mark from './assets/mark.svg';
 import {
   GetState, RefreshEgress, GetNodeGroup, SelectNode, ApplyNode, AddApp,
   ScanPreview, RemoveApp, SetConfig, OpenConfigDir, Quit,
-  LaunchApp, StopApp, DiscoveredApps, InspectResiduals, CleanResiduals, PickExe, ClearError, ForceQuit
+  LaunchApp, StopApp, DiscoveredApps, InspectResiduals, CleanResiduals, PickExe, ClearError, ForceQuit, ExtensionScript, FocusApp
 } from '../wailsjs/go/main/App';
 import { EventsOn, WindowHide } from '../wailsjs/runtime/runtime';
 
@@ -77,14 +77,20 @@ function renderMain() {
   const initMode = !isInitialized();
 
   const rows = apps.map(a => {
-    // One primary action per row: start when stopped, restart when unmanaged or
-    // blocked. The action name comes from the backend so the button can never
-    // claim something the backend would refuse.
-    const label = a.action === 'restart' ? '重启隔离' : '启动';
-    // Interaction-level disable, bound to the same fact the backend gate uses.
-    // The backend still re-checks; this only stops a click that would be refused.
-    const blocked = !ready || busy === a.name;
-    const title = !ready ? `通道未就绪：${state.launchBlockReason || '无法启动'}` : (a.action === 'restart' ? '重启并进入隔离' : '通过 ProcCage 启动');
+    // One primary action per row: open when already hosted, restart when
+    // unmanaged or blocked, start when stopped. The action name comes from the
+    // backend so the button can never claim something the backend would refuse.
+    const label = a.action === 'open' ? '打开' : (a.action === 'restart' ? '重启隔离' : '启动');
+    // Interaction-level disable. Only actions that need the network channel are
+    // gated: opening an already-running application does not, so disabling it
+    // would be a lie about why. The backend still re-checks every launch.
+    const needsChannel = a.action !== 'open';
+    const blocked = (needsChannel && !ready) || busy === a.name;
+    const title = a.action === 'open'
+      ? '应用正在受管运行，点击置前窗口'
+      : (!ready
+        ? `通道未就绪：${state.launchBlockReason || '无法启动'}`
+        : (a.action === 'restart' ? '重启并进入隔离' : '通过 ProcCage 启动'));
     return `<div class="app-row">
       <div class="app-icon">${iconTile(a)}</div>
       <div class="app-main">
@@ -336,9 +342,6 @@ function renderAdd() {
             <details class="fold inline"><summary>查看路径</summary><div class="chosen-path">${esc(addDraft.exePath)}</div></details>
           </div>
         </div>
-        <label class="switch-row"><span>扫描同目录专属子进程</span>
-          <input type="checkbox" id="scanToggle" ${addDraft.scanDir ? 'checked' : ''}/>
-        </label>
         <details class="fold">
           <summary>关联进程与保护边界（${addDraft.procs.length} 个）</summary>
           <div class="proc-list">${procs}</div>
@@ -446,7 +449,7 @@ function bindEvents() {
         case 'pick': await doPick(); break;
         case 'confirm-add': await doAdd(); break;
         case 'open-dir': await OpenConfigDir(); break;
-        case 'open-github': window.open('https://github.com/', '_blank'); break;
+        case 'open-github': window.open('https://github.com/yijin840/ProcCage', '_blank'); break;
         case 'inspect-residual': residual = await InspectResiduals(); render(); break;
         case 'cancel-residual': residual = null; render(); break;
         case 'do-clean': await doClean(); break;
@@ -470,11 +473,15 @@ function bindEvents() {
       if (!name || busy) return;
       busy = name; render();
       try {
-        if (el.dataset.action === 'restart') {
-          // Unmanaged or blocked: stop what is hosted, then relaunch through the
-          // gate. The backend refuses if a foreign instance is still alive, and
-          // that refusal is what the user needs to see.
-          await StopApp(name);
+        if (el.dataset.action === 'open') {
+          // Already hosted and protected: bring the window forward. Restarting
+          // would terminate the user's work and change nothing about protection.
+          state = await FocusApp(name);
+        } else if (el.dataset.action === 'restart') {
+          // Unmanaged or blocked: close the hosted instance, then relaunch
+          // through the gate. The backend refuses if a foreign instance is still
+          // alive, and it never force-closes, so a refusal must surface.
+          state = await StopApp(name);
           state = await LaunchApp(name);
         } else {
           state = await LaunchApp(name);
@@ -512,13 +519,6 @@ function bindEvents() {
     });
   });
 
-  const scan = document.getElementById('scanToggle');
-  if (scan) scan.addEventListener('change', async () => {
-    addDraft.scanDir = scan.checked;
-    if (addDraft.exePath) addDraft.procs = await ScanPreview(addDraft.exePath, addDraft.scanDir) || [];
-    render();
-  });
-
   const auto = document.getElementById('autoStart');
   if (auto) auto.addEventListener('change', async () => {
     state = await SetConfig({ silent_start: auto.checked });
@@ -540,11 +540,28 @@ function openRowMenu(name, anchor) {
   setTimeout(() => document.addEventListener('click', close, { once: true }), 0);
   div.querySelector('[data-m="stop"]').onclick = async ev => {
     ev.stopPropagation(); close();
-    state = await StopApp(name); render();
+    try {
+      state = await StopApp(name);
+    } catch (e) {
+      // The backend refuses when the app did not close (it never force-kills),
+      // so the reason has to reach the user instead of the click doing nothing.
+      state = await GetState();
+      state.lastError = String(e && e.message ? e.message : e);
+    }
+    render();
   };
   div.querySelector('[data-m="remove"]').onclick = async ev => {
     ev.stopPropagation(); close();
-    state = await RemoveApp(name); render();
+    // Removing drops the configuration and later its rules. A single click in a
+    // popup menu is too easy to hit by accident, so it is confirmed.
+    if (!window.confirm(`确定移除「${name}」吗？\n\n移除只删除托管配置，不会卸载该应用。`)) return;
+    try {
+      state = await RemoveApp(name);
+    } catch (e) {
+      state = await GetState();
+      state.lastError = String(e && e.message ? e.message : e);
+    }
+    render();
   };
 }
 
@@ -607,7 +624,7 @@ async function doClean() {
 
 async function doCopyScript() {
   try {
-    await navigator.clipboard.writeText(EXTENSION_SCRIPT);
+    await navigator.clipboard.writeText(await ExtensionScript());
     state.lastError = '';
   } catch (_) { /* clipboard can be blocked; the steps below still apply */ }
   render();
@@ -632,22 +649,7 @@ async function doSaveConnect() {
   overlay = ''; render();
 }
 
-// The exact script from docs/CLASH_VERGE_EXTENSION.md, kept in one place so the
-// copy button and the documentation cannot drift apart.
-const EXTENSION_SCRIPT = `function main(config) {
-  const GROUP = "ProcCage-Node";
-  const PORT = 7898;
-  const skip = new Set(["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"]);
-  const names = (config.proxies || [])
-    .map(p => p && p.name)
-    .filter(n => n && !skip.has(n) && !String(n).startsWith("自动选择"));
-  if (!names.length) return config;
-  config["proxy-groups"] = (config["proxy-groups"] || []).filter(g => g.name !== GROUP);
-  config["proxy-groups"].unshift({ name: GROUP, type: "select", proxies: names });
-  config.listeners = (config.listeners || []).filter(l => l.name !== "proccage-socks");
-  config.listeners.push({ name: "proccage-socks", type: "socks", listen: "127.0.0.1", port: PORT, proxy: GROUP });
-  return config;
-}`;
+
 
 async function init() {
   try {

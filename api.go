@@ -8,11 +8,11 @@ import (
 	"strings"
 	"time"
 
-	"ProcCage/internal/channel"
 	"ProcCage/internal/config"
 	"ProcCage/internal/control"
 	"ProcCage/internal/discovery"
 	"ProcCage/internal/engine"
+	"ProcCage/internal/launcher"
 	"ProcCage/internal/mihomo"
 	"ProcCage/internal/winexec"
 
@@ -71,11 +71,28 @@ func (a *App) ToggleApp(name string, enabled bool) ViewState {
 
 // AddApp 添加应用（含目录扫描）。It only stores configuration; it never
 // starts the application, which the UI states explicitly.
+// AddApp adds an application and saves its configuration.
+//
+// It only writes configuration. It does not start the application, does not
+// attach to a running instance, and does not install a block for a process it
+// did not launch - adding an app that is already running would otherwise cut its
+// network the moment the rules were reconciled, which is a side effect nobody
+// asked for. The rule set is applied on the next reconcile, and only for paths
+// this application owns.
 func (a *App) AddApp(name, exePath string, scanDir bool) ViewState {
 	if _, err := os.Stat(exePath); err != nil {
 		a.setError("应用路径不存在: " + err.Error())
 		return a.GetState()
 	}
+
+	// PC-09: a shared interpreter cannot be managed as an application. Blocking
+	// node.exe or python.exe by path would affect every program that uses it,
+	// and there is no way to attribute that block to one application.
+	if engine.IsSharedTool(exePath) {
+		a.setError(fmt.Sprintf("%s 是共享工具（可能被多个程序使用），不能作为受管应用添加。请选择该程序自己的可执行文件。", filepath.Base(exePath)))
+		return a.GetState()
+	}
+
 	name = strings.TrimSpace(name)
 	if name == "" {
 		name = strings.TrimSuffix(filepath.Base(exePath), filepath.Ext(exePath))
@@ -100,23 +117,32 @@ func (a *App) AddApp(name, exePath string, scanDir bool) ViewState {
 		a.state.LastError = "保存配置失败: " + err.Error()
 	}
 	a.mu.Unlock()
-	_ = a.ensureGuard()
-	a.refresh()
+	a.reconcile()
 	return a.GetState()
 }
 
 // RemoveApp removes an application. If it is hosted, its processes are stopped
 // first so the removal cannot leave a running process behind a rule set that no
 // longer covers it.
-func (a *App) RemoveApp(name string) ViewState {
+// RemoveApp removes an application.
+//
+// If it is hosted, ProcCage asks it to close and waits. It does not force-kill:
+// the process is a user's editor or browser, and terminating it destroys work
+// ProcCage did not create. When the process does not exit, the removal is
+// refused and the configuration stays, because dropping the entry while the
+// process runs would delete the very rules that keep it from escaping.
+func (a *App) RemoveApp(name string) (ViewState, error) {
 	a.mu.Lock()
 	proc := a.managed[name]
-	delete(a.managed, name)
 	a.mu.Unlock()
 
 	if proc != nil {
-		proc.Kill()
-		proc.Wait()
+		if !a.gracefulStop(proc) {
+			return a.GetState(), fmt.Errorf("%s 仍在运行，已取消移除。请先保存工作并正常关闭该应用。", name)
+		}
+		a.mu.Lock()
+		delete(a.managed, name)
+		a.mu.Unlock()
 	}
 
 	a.mu.Lock()
@@ -131,9 +157,22 @@ func (a *App) RemoveApp(name string) ViewState {
 		a.state.LastError = "保存配置失败: " + err.Error()
 	}
 	a.mu.Unlock()
-	_ = a.ensureGuard()
-	a.refresh()
-	return a.GetState()
+	a.reconcile()
+	return a.GetState(), nil
+}
+
+// gracefulStop requests a normal close and waits for the process to exit.
+//
+// It returns whether the process is gone. A process without a message pump, or
+// one showing a "save changes?" dialog, will not exit within the window - and
+// that is reported rather than worked around with a kill.
+func (a *App) gracefulStop(proc *launcher.Process) bool {
+	pid := proc.PID()
+	if pid <= 0 {
+		return true
+	}
+	engine.RequestGracefulStop(uint32(pid))
+	return engine.WaitForExit(uint32(pid), gracefulStopTimeout)
 }
 
 // PickExe 使用原生文件对话框，返回真实绝对路径。
@@ -219,41 +258,18 @@ func (a *App) LaunchApp(name string) (ViewState, error) {
 		return a.GetState(), fmt.Errorf("%s 运行中 · 未受管，请先关闭后重启", name)
 	}
 
-	// 1. No TUN / system proxy conflict.
-	conflict := channel.Conflict{TUN: control.TunOn(), SystemProxy: control.SystemProxyOn()}
-	if conflict.Any() {
-		return a.GetState(), fmt.Errorf("%s 已开启，请先关闭后再启动受管应用", conflict.Describe())
-	}
-
-	// 2. Dedicated channel and selected node are valid.
-	clashRunning, _ := control.ClashAlive(a.currentClashPort())
-	port := a.channelTarget()
-	entryAlive := false
-	if port > 0 {
-		entryAlive, _ = control.ClashAlive(port)
-	}
-	facts := channel.Facts{ClashRunning: clashRunning, EntryAlive: entryAlive}
-	if entryAlive {
-		if group, err := a.readManagedGroup(); err == nil {
-			facts.GroupFound = true
-			facts.GroupIsSelector = strings.EqualFold(group.Type, "Selector")
-			facts.GroupMembers = len(group.All)
-			facts.GroupCurrent = group.Current
-		}
-	}
-	if dec := channel.Decide(facts); !dec.Ready {
-		return a.GetState(), fmt.Errorf("专用通道未就绪: %s", dec.Title)
-	}
-
-	// 3. Guard rules are really in force for this application.
-	if err := a.ensureGuard(); err != nil {
-		return a.GetState(), fmt.Errorf("防火墙保护未生效: %w", err)
-	}
-
-	// 4. Relay runs, then the process is created and the hook confirmed loaded.
-	if err := a.startRelay(); err != nil {
+	// The gate is a single decision, not a second copy of one.
+	//
+	// LaunchApp used to re-derive its own conditions, which is how it drifted
+	// from what the UI showed and from what reconcile enforced. It now runs the
+	// same reconcile the poll runs and reads the result, so there is exactly one
+	// definition of "may this launch". The only extra step here is a *fresh*
+	// egress measurement: a cached sample could be minutes old, and the point of
+	// the gate is to describe the network as it is at this moment.
+	if err := a.verifyChannelForLaunch(); err != nil {
 		return a.GetState(), err
 	}
+
 	proc, err := a.launcher.Start(target.ExePath, nil)
 	if err != nil {
 		a.setError(err.Error())
@@ -286,35 +302,29 @@ func (a *App) currentClashPort() int {
 	return a.cfg.ClashPort
 }
 
-// StopApp stops a managed application after asking the user to save work. It
-// never kills an unmanaged process: that would destroy work ProcCage did not
-// create.
-func (a *App) StopApp(name string) ViewState {
+// StopApp asks a managed application to close.
+//
+// It never force-kills and never kills an unmanaged process. The 5-second
+// timeout followed by proc.Kill() that used to live here meant a "stop" click
+// could silently destroy unsaved work; a process that does not close is now
+// reported back to the user, who can save and close it themselves.
+func (a *App) StopApp(name string) (ViewState, error) {
 	a.mu.Lock()
 	proc := a.managed[name]
 	a.mu.Unlock()
 	if proc == nil {
-		return a.GetState()
+		return a.GetState(), nil
 	}
 
-	// A graceful close first: the window gets a chance to prompt for unsaved
-	// work. Only if it does not exit does the process get terminated.
-	if pid := proc.PID(); pid > 0 {
-		_ = winexec.Command("taskkill.exe", "/PID", fmt.Sprint(pid)).Run()
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
-			if !engine.PIDAlive(uint32(pid)) {
-				break
-			}
-			time.Sleep(200 * time.Millisecond)
-		}
+	if !a.gracefulStop(proc) {
+		return a.GetState(), fmt.Errorf("%s 尚未退出（可能在等待保存确认）。请保存工作并正常关闭后重试。", name)
 	}
-	proc.Kill()
+
 	a.mu.Lock()
 	delete(a.managed, name)
 	a.mu.Unlock()
-	a.refresh()
-	return a.GetState()
+	a.reconcile()
+	return a.GetState(), nil
 }
 
 // RunningApps lists the applications ProcCage is currently hosting.
@@ -402,8 +412,13 @@ func (a *App) ApplyNode() (ViewState, error) {
 		return a.GetState(), fmt.Errorf("未选择要应用的节点")
 	}
 
-	// 1. Pause and drop.
+	// 1. Pause and drop. gateOpen is cleared with it: reconcile only acts on a
+	// transition, so leaving the flag set would mean the gate is never reopened
+	// once the switch succeeds.
 	a.pauseRelay()
+	a.mu.Lock()
+	a.gateOpen = false
+	a.mu.Unlock()
 	a.verifySeq.Add(1)
 
 	cfg, err := a.vergeConfig()
@@ -432,26 +447,75 @@ func (a *App) ApplyNode() (ViewState, error) {
 	a.state.NodeError = ""
 	a.mu.Unlock()
 
-	// 3. Verify the new channel before letting anything through. The node is
-	// read back from Clash rather than assumed: a switch the core ignored must
-	// not be reported as applied.
+	// 3. Read the node back. A switch the core ignored must not be reported as
+	// applied, and an unconfirmed switch keeps the channel paused.
 	group, gerr := a.readManagedGroup()
 	if gerr != nil || !strings.EqualFold(group.Current, name) {
 		a.mu.Lock()
 		a.state.NodeError = "切换后无法确认节点已生效，保持阻断"
 		a.mu.Unlock()
-		// Deliberately no resume here: an unconfirmed switch keeps the channel
-		// paused, and reconcile reports it as blocking rather than as healthy.
 		a.reconcile()
 		return a.GetState(), fmt.Errorf("切换后无法确认节点已生效")
 	}
 
-	// 4. Resume and take a fresh sample for the new exit. reconcile is used
-	// because refresh is guarded against running during a switch, and this is
-	// the switch itself finishing.
-	a.resumeRelay()
+	// 4. Measure the new exit through the dedicated channel before letting
+	// anything through. This is the step that makes the switch meaningful: the
+	// node name changing proves the group moved, not that traffic now leaves
+	// from somewhere else. A failed measurement leaves the channel paused.
+	port := a.channelTarget()
+	if port == 0 {
+		a.mu.Lock()
+		a.state.NodeError = "切换后专用入口不可用，保持阻断"
+		a.mu.Unlock()
+		a.reconcile()
+		return a.GetState(), fmt.Errorf("切换后专用入口不可用")
+	}
+	info, probeErr := control.ProbeEgress(port)
+	if probeErr != nil {
+		a.mu.Lock()
+		a.state.NodeError = "切换后出口验证失败，保持阻断"
+		// The cached exit now describes the previous node.
+		a.state.Egress.Stale = true
+		a.state.Egress.VerifyError = probeErr.Error()
+		a.mu.Unlock()
+		a.reconcile()
+		return a.GetState(), fmt.Errorf("切换后出口验证失败: %w", probeErr)
+	}
+
+	// 5. Publish the confirmed new exit and re-baseline the lock, then reconcile
+	// to reopen the gate. The lock follows a switch the user performed
+	// deliberately: keeping the old baseline would immediately latch a drift
+	// against the node they just chose.
+	a.mu.Lock()
+	eg := &a.state.Egress
+	eg.IP = info.IP
+	eg.Region = info.Region
+	eg.City = info.City
+	eg.Country = info.Country
+	eg.Org = info.Org
+	eg.ASN = info.ASN
+	eg.NetType = info.NetType
+	eg.Source = info.Source
+	eg.CheckedAt = time.Now().Format("2006-01-02 15:04:05")
+	eg.Stale = false
+	eg.Error = ""
+	eg.VerifyError = ""
+	hadLock := a.cfg.LockedIP != ""
+	if hadLock {
+		a.cfg.LockedIP = info.IP
+		a.cfg.LockedRegion = info.Region
+	}
+	a.driftLatched = false
+	saveErr := error(nil)
+	if hadLock {
+		saveErr = a.store.Save(a.cfg)
+	}
+	a.mu.Unlock()
+	if saveErr != nil {
+		a.setError("保存新出口基准失败: " + saveErr.Error())
+	}
+
 	a.verifySeq.Add(1)
-	a.updateEgressInfo()
 	a.reconcile()
 	return a.GetState(), nil
 }
@@ -583,36 +647,81 @@ func (a *App) OpenConfigDir() {
 type ResidualReport struct {
 	RuleCount int  `json:"ruleCount"`
 	TaskFound bool `json:"taskFound"`
-	Managed   []string `json:"managed"`
+	// Managed lists applications ProcCage is hosting right now.
+	Managed []string `json:"managed"`
+	// LivePaths lists configured executables that are running, including ones
+	// launched outside ProcCage. It comes from the OS process table rather than
+	// from ProcCage's own bookkeeping, because a process started by the user has
+	// no entry there and would otherwise be invisible.
+	LivePaths []string `json:"livePaths"`
+	// Blocked is set when the state could not be established, with the reason.
+	// A non-empty value means cleanup must be refused: the check is deliberately
+	// conservative, since deleting rules under a live process unblocks it.
+	Blocked string `json:"blocked"`
 }
 
 // InspectResiduals checks the ProcCage-owned leftovers without changing them.
+//
+// It combines two independent sources: ProcCage's in-memory managed set, and a
+// snapshot of the OS process table matched against the configured executables.
+// Neither is sufficient alone - the memory set misses user-launched instances,
+// and the process table alone cannot tell a managed instance from a foreign one
+// - so both are consulted before any claim is made.
 func (a *App) InspectResiduals() (ResidualReport, error) {
 	rep := ResidualReport{}
 	n, err := a.firewall.CountRules()
 	if err != nil {
-		return rep, err
+		// Not being able to count is itself a reason not to touch anything.
+		rep.Blocked = "无法读取防火墙规则：" + err.Error()
+		return rep, nil
 	}
 	rep.RuleCount = n
 	rep.TaskFound = scheduledTaskExists("ProcCage")
+
 	a.mu.Lock()
+	hosted := make([]string, 0, len(a.managed))
 	for name := range a.managed {
-		rep.Managed = append(rep.Managed, name)
+		hosted = append(hosted, name)
 	}
 	a.mu.Unlock()
+	rep.Managed = hosted
+
+	if live := engine.LivePaths(a.guardPaths()); len(live) > 0 {
+		rep.LivePaths = live
+	}
+
+	// Conservative refusals. Each one means "the safe state is not established",
+	// and any of them forbids removing rules.
+	switch {
+	case len(rep.Managed) > 0:
+		rep.Blocked = "仍有受管应用在运行"
+	case len(rep.LivePaths) > 0:
+		rep.Blocked = "已配置的可执行文件仍在运行"
+	case a.cfg == nil:
+		rep.Blocked = "配置无法读取"
+	case rep.RuleCount > 0 && len(a.cfg.Apps) == 0:
+		// Rules exist with no configured applications. That mismatch means the
+		// rules were left by an earlier configuration or another profile, and
+		// removing them without knowing what they protect is not safe.
+		rep.Blocked = "存在 ProcCage 规则但没有对应配置，无法确认其用途"
+	}
 	return rep, nil
 }
 
 // CleanResiduals removes only resources that are provably ProcCage's: its own
-// firewall rules and its own scheduled task. It refuses while a managed process
-// is still running, because deleting the rules then would leave that process
-// unprotected.
+// firewall rules and its own scheduled task.
+//
+// It refuses whenever the safe state cannot be established. The check is
+// intentionally stricter than "is a managed process running": a process the user
+// started is unprotected by definition, and deleting the rules that keep it
+// contained would be worse than leaving a stale rule behind.
 func (a *App) CleanResiduals() (ViewState, error) {
-	a.mu.Lock()
-	running := len(a.managed) > 0
-	a.mu.Unlock()
-	if running {
-		return a.GetState(), fmt.Errorf("仍有受管应用在运行，请先正常关闭后再清理")
+	rep, err := a.InspectResiduals()
+	if err != nil {
+		return a.GetState(), err
+	}
+	if rep.Blocked != "" {
+		return a.GetState(), fmt.Errorf("已拒绝清理：%s", rep.Blocked)
 	}
 	if err := a.firewall.RemoveAll(); err != nil {
 		return a.GetState(), err
@@ -622,7 +731,16 @@ func (a *App) CleanResiduals() (ViewState, error) {
 			return a.GetState(), fmt.Errorf("删除开机任务失败: %s", strings.TrimSpace(string(out)))
 		}
 	}
-	a.refresh()
+	// Re-check instead of reporting success: a rule that survives the delete
+	// would otherwise go unnoticed.
+	after, err := a.InspectResiduals()
+	if err != nil {
+		return a.GetState(), err
+	}
+	if after.RuleCount > 0 || after.TaskFound {
+		return a.GetState(), fmt.Errorf("清理未完成：仍有 %d 条规则、任务存在=%v", after.RuleCount, after.TaskFound)
+	}
+	a.reconcile()
 	return a.GetState(), nil
 }
 
@@ -635,70 +753,92 @@ func scheduledTaskExists(name string) bool {
 
 // Quit shuts ProcCage down without destroying protection it cannot vouch for.
 //
-// If a managed application is still hosted, this refuses and returns an error
-// instead of quitting: the user needs to see the warning and decide, and a
-// message written immediately before runtime.Quit would never be read. The
-// guard rules are left in place, because deleting them would turn a blocked
-// application into one with unrestricted network access.
-//
-// ForceQuit is the explicit override. It still keeps the rules whenever a
-// managed process is alive.
+// If a managed application is still hosted, this refuses and returns an error:
+// the user needs to see the warning and decide, and a message written
+// immediately before runtime.Quit would never be read. The guard rules stay,
+// because deleting them would turn a blocked application into one with
+// unrestricted network access.
 func (a *App) Quit() error {
-	a.mu.Lock()
-	hosted := make([]string, 0, len(a.managed))
-	for name := range a.managed {
-		hosted = append(hosted, name)
-	}
-	a.mu.Unlock()
-
+	hosted := a.hostedNames()
 	if len(hosted) > 0 {
-		// Refuse, keep everything as it is, and let the UI ask for confirmation.
 		return fmt.Errorf("仍有受管应用在运行（%s）。请先保存工作并正常关闭它们，再退出。防火墙规则已保留。",
 			strings.Join(hosted, "、"))
 	}
-	a.shutdown(false)
+	a.shutdown()
 	return nil
 }
 
-// ForceQuit is the confirmed path: the user has been told about the hosted
-// applications and chose to exit anyway. Guard rules are still preserved when a
-// managed process could not be closed, because removing them would unblock it.
-func (a *App) ForceQuit() {
-	a.shutdown(true)
+// ForceQuit is the confirmed path.
+//
+// Confirmation changes who decides to try closing, not whether the safety check
+// runs. It asks every managed application to close, then checks the OS process
+// table: if any managed executable or its configured helper paths are still
+// alive, ProcCage refuses to exit and keeps running with its rules intact.
+// Exiting anyway while a blocked process survived would leave that process with
+// no guard and no relay - the worst of both states.
+func (a *App) ForceQuit() error {
+	a.mu.Lock()
+	procs := make([]*launcher.Process, 0, len(a.managed))
+	for _, p := range a.managed {
+		procs = append(procs, p)
+	}
+	a.mu.Unlock()
+
+	for _, p := range procs {
+		engine.RequestGracefulStop(uint32(p.PID()))
+	}
+	for _, p := range procs {
+		engine.WaitForExit(uint32(p.PID()), gracefulStopTimeout)
+	}
+
+	// Verify against the process table, not the bookkeeping: a process that
+	// ignored the close request is still running even though a handle says it
+	// was asked to stop.
+	if alive := engine.LivePaths(a.guardPaths()); len(alive) > 0 {
+		names := make([]string, 0, len(alive))
+		for _, p := range alive {
+			names = append(names, filepath.Base(p))
+		}
+		return fmt.Errorf("受管进程仍在运行（%s），已取消退出并保留防火墙规则。请先保存工作并正常关闭。",
+			strings.Join(names, "、"))
+	}
+
+	a.shutdown()
+	return nil
 }
 
-// shutdown performs the exit. keepRules is forced on whenever a managed process
-// may still be alive, regardless of what the caller asked for.
-func (a *App) shutdown(force bool) {
+// hostedNames returns the applications ProcCage is currently hosting.
+func (a *App) hostedNames() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := make([]string, 0, len(a.managed))
+	for name := range a.managed {
+		out = append(out, name)
+	}
+	return out
+}
+
+// shutdown performs the exit.
+//
+// Both callers have already established that no managed process is alive, which
+// is what makes removing the guard rules safe. A process that outlives a close
+// request never reaches here, so its rules are never deleted underneath it.
+func (a *App) shutdown() {
 	if !a.closing.CompareAndSwap(false, true) {
 		return
 	}
 	close(a.stopCh)
-
-	a.mu.Lock()
-	managed := len(a.managed) > 0
-	a.mu.Unlock()
 
 	a.applyMu.Lock()
 	if a.relay != nil {
 		_ = a.relay.Stop()
 		a.relay = nil
 	}
-	// Removing the rules is only safe when nothing is hosted: no process is
-	// relying on them to stay blocked.
-	if !managed && !force {
-		_ = a.firewall.RemoveAll()
-	}
+	_ = a.firewall.RemoveAll()
 	a.applyMu.Unlock()
 
 	a.mu.Lock()
-	for name, proc := range a.managed {
-		// A graceful close is attempted. Force-killing the user's editor is not
-		// acceptable, so a process that does not exit is left running - and
-		// blocked, because its rules were kept.
-		_ = winexec.Command("taskkill.exe", "/PID", fmt.Sprint(proc.PID())).Run()
-		delete(a.managed, name)
-	}
+	a.managed = map[string]*launcher.Process{}
 	a.mu.Unlock()
 
 	if a.tray != nil {
@@ -736,4 +876,20 @@ func (a *App) requestQuitFromTray() {
 			runtime.EventsEmit(a.ctx, "navigate", "main")
 		}
 	}
+}
+
+// ExtensionScript returns the Clash Verge extension script for the UI to copy.
+//
+// It is served from the backend so the script the user pastes and the group name
+// the backend looks for cannot drift apart. The port follows the configured
+// dedicated port, because a script that opens 7898 while ProcCage dials another
+// port would produce a channel that never comes up.
+func (a *App) ExtensionScript() string {
+	a.mu.Lock()
+	port := a.cfg.NodePort
+	a.mu.Unlock()
+	if port == 0 {
+		port = mihomo.ManagedPort
+	}
+	return mihomo.ExtensionScriptForPort(port)
 }

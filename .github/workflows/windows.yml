@@ -51,6 +51,13 @@ jobs:
       - name: Run Go tests
         run: go test ./...
 
+      # The stage4 verification tool needs the proccage_verify tag, which is
+      # what enables relay.MapDestination. Building it in CI is the check that
+      # the tagged path still compiles, so a change to the relay package cannot
+      # silently break the verification tool.
+      - name: Build stage4 verification tool
+        run: go build -tags proccage_verify ./tools/poc/stage4verify
+
       - name: Build hook64.dll
         shell: pwsh
         run: ./native/build-hook.ps1 -CC "C:\msys64\mingw64\bin\gcc.exe"

@@ -6,8 +6,6 @@ export function AddApp(arg1:string,arg2:string,arg3:boolean):Promise<main.ViewSt
 
 export function ApplyNode():Promise<main.ViewState>;
 
-export function ApplyState(arg1:string):Promise<void>;
-
 export function CleanResiduals():Promise<main.ViewState>;
 
 export function ClearError():Promise<main.ViewState>;
@@ -15,6 +13,10 @@ export function ClearError():Promise<main.ViewState>;
 export function ConfigPath():Promise<string>;
 
 export function DiscoveredApps():Promise<Array<main.AppView>>;
+
+export function ExtensionScript():Promise<string>;
+
+export function FocusApp(arg1:string):Promise<main.ViewState>;
 
 export function ForceQuit():Promise<void>;
 
