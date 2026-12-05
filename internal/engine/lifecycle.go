@@ -1,10 +1,67 @@
 package engine
 
 import (
+	"fmt"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"golang.org/x/sys/windows"
 )
+
+// LivePathsChecked fails closed when a same-named process cannot be inspected.
+// It is intended for decisions that would remove network protection.
+func LivePathsChecked(paths []string) ([]string, error) {
+	want := map[string]string{}
+	names := map[string]bool{}
+	for _, p := range paths {
+		if p != "" {
+			want[normalizePath(p)] = p
+			names[strings.ToLower(filepath.Base(p))] = true
+		}
+	}
+	if len(want) == 0 {
+		return nil, nil
+	}
+	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer windows.CloseHandle(snapshot)
+	seen := map[string]bool{}
+	var out []string
+	var entry windows.ProcessEntry32
+	entry.Size = uint32(unsafeSizeofProcessEntry)
+	for err = windows.Process32First(snapshot, &entry); err == nil; err = windows.Process32Next(snapshot, &entry) {
+		name := windows.UTF16ToString(entry.ExeFile[:])
+		if !names[strings.ToLower(name)] {
+			continue
+		}
+		h, e := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, entry.ProcessID)
+		if e != nil {
+			if e == windows.ERROR_INVALID_PARAMETER {
+				continue
+			}
+			return nil, fmt.Errorf("无法检查 %s 的进程: %w", name, e)
+		}
+		buf := make([]uint16, 32768)
+		n := uint32(len(buf))
+		e = windows.QueryFullProcessImageName(h, 0, &buf[0], &n)
+		windows.CloseHandle(h)
+		if e != nil {
+			return nil, fmt.Errorf("无法检查 %s 的进程路径: %w", name, e)
+		}
+		key := normalizePath(windows.UTF16ToString(buf[:n]))
+		if original, ok := want[key]; ok && !seen[key] {
+			seen[key] = true
+			out = append(out, original)
+		}
+	}
+	if err != windows.ERROR_NO_MORE_FILES {
+		return nil, err
+	}
+	return out, nil
+}
 
 // RequestGracefulStop asks a process's top-level windows to close, which is what
 // gives an editor the chance to prompt for unsaved work.

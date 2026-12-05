@@ -141,29 +141,52 @@ func (l *Launcher) inject(pi *syscall.ProcessInformation) error {
 		}
 	}
 
-	loadLibraryA := kernel32.NewProc("LoadLibraryA")
-	addr := loadLibraryA.Addr()
+	systemDir, err := windows.GetSystemDirectory()
+	if err != nil {
+		return fmt.Errorf("%w: 无法定位系统 DNS 库", ErrInjectionFailed)
+	}
+	// Keep DNSAPI resident before loading the hook, so its exported DNS paths
+	// can be hooked even when the application would otherwise load it later.
+	// This alone does not establish complete DNS or child-process coverage.
+	if err := injectLibrary(pi, filepath.Join(systemDir, "dnsapi.dll")); err != nil {
+		return err
+	}
+	return injectLibrary(pi, l.DLLPath)
+}
+
+func injectLibrary(pi *syscall.ProcessInformation, path string) error {
+	loadLibraryW := kernel32.NewProc("LoadLibraryW")
+	addr := loadLibraryW.Addr()
 	if addr == 0 {
-		return fmt.Errorf("%w: 找不到 LoadLibraryA", ErrInjectionFailed)
+		return fmt.Errorf("%w: 找不到 LoadLibraryW", ErrInjectionFailed)
 	}
 
-	pathBytes := append([]byte(l.DLLPath), 0)
+	pathUnits, err := windows.UTF16FromString(path)
+	if err != nil {
+		return fmt.Errorf("%w: 无效模块路径", ErrInjectionFailed)
+	}
+	byteCount := uintptr(len(pathUnits) * 2)
 	remote, _, err := procVirtualAllocEx.Call(
-		uintptr(pi.Process), 0, uintptr(len(pathBytes)),
+		uintptr(pi.Process), 0, byteCount,
 		memCommit|memReserve, pageReadWrite,
 	)
 	if remote == 0 {
 		return fmt.Errorf("%w: VirtualAllocEx: %v", ErrInjectionFailed, err)
 	}
-	defer procVirtualFreeEx.Call(uintptr(pi.Process), remote, 0, memRelease)
+	safeToFree := true
+	defer func() {
+		if safeToFree {
+			procVirtualFreeEx.Call(uintptr(pi.Process), remote, 0, memRelease)
+		}
+	}()
 
 	var written uintptr
 	r, _, err := procWriteProcessMem.Call(
 		uintptr(pi.Process), remote,
-		uintptr(unsafe.Pointer(&pathBytes[0])), uintptr(len(pathBytes)),
+		uintptr(unsafe.Pointer(&pathUnits[0])), byteCount,
 		uintptr(unsafe.Pointer(&written)),
 	)
-	if r == 0 {
+	if r == 0 || written != byteCount {
 		return fmt.Errorf("%w: WriteProcessMemory: %v", ErrInjectionFailed, err)
 	}
 
@@ -175,19 +198,27 @@ func (l *Launcher) inject(pi *syscall.ProcessInformation) error {
 	}
 	defer procCloseHandle.Call(thread)
 
-	syscall.WaitForSingleObject(syscall.Handle(thread), 10000)
+	result, waitErr := syscall.WaitForSingleObject(syscall.Handle(thread), 10000)
+	if waitErr != nil || result != windows.WAIT_OBJECT_0 {
+		// Never free a remote argument while a timed-out thread may still use it.
+		procTerminateProcess.Call(uintptr(pi.Process), 1)
+		if exited, e := syscall.WaitForSingleObject(pi.Process, 5000); e != nil || exited != windows.WAIT_OBJECT_0 {
+			safeToFree = false
+		}
+		return fmt.Errorf("%w: 模块加载未完成", ErrInjectionFailed)
+	}
 
 	// Verify by enumerating the target's modules. GetExitCodeThread would be the
 	// obvious check, but it returns a 32-bit code while a 64-bit HMODULE is a
 	// 64-bit address, so a legitimate load can read back as zero and be
 	// mistaken for a failure.
-	loaded, modules, err := moduleLoaded(uint32(pi.ProcessId), filepath.Base(l.DLLPath))
+	loaded, modules, err := moduleLoaded(uint32(pi.ProcessId), filepath.Base(path))
 	if err != nil {
 		return fmt.Errorf("%w: 无法枚举目标模块: %v", ErrInjectionFailed, err)
 	}
 	if !loaded {
 		return fmt.Errorf("%w: 目标进程未加载 %s（已加载 %d 个模块: %v）",
-			ErrInjectionFailed, filepath.Base(l.DLLPath), len(modules), modules)
+			ErrInjectionFailed, filepath.Base(path), len(modules), modules)
 	}
 	return nil
 }
@@ -265,18 +296,5 @@ func buildCmdline(exe string, args []string) string {
 }
 
 func quoteArg(s string) string {
-	if s == "" {
-		return `""`
-	}
-	needs := false
-	for _, r := range s {
-		if r == ' ' || r == '\t' || r == '"' {
-			needs = true
-			break
-		}
-	}
-	if !needs {
-		return s
-	}
-	return `"` + s + `"`
+	return syscall.EscapeArg(s)
 }

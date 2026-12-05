@@ -53,6 +53,26 @@ func (a *App) readManagedGroup() (*mihomo.Group, error) {
 // ToggleApp enables or disables an application. Disabling removes its guard
 // rules on the next reconcile, so a disabled app is never silently protected.
 func (a *App) ToggleApp(name string, enabled bool) ViewState {
+	a.launchMu.Lock()
+	defer a.launchMu.Unlock()
+	if !enabled {
+		a.mu.Lock()
+		var target *config.App
+		for _, app := range a.cfg.Apps {
+			if app.Name == name {
+				copy := app
+				target = &copy
+				break
+			}
+		}
+		a.mu.Unlock()
+		if target != nil {
+			if err := ensureAppStopped(*target); err != nil {
+				a.setError(err.Error())
+				return a.GetState()
+			}
+		}
+	}
 	a.mu.Lock()
 	for i := range a.cfg.Apps {
 		if a.cfg.Apps[i].Name == name {
@@ -132,8 +152,18 @@ func (a *App) AddApp(name, exePath string, scanDir bool) ViewState {
 // refused and the configuration stays, because dropping the entry while the
 // process runs would delete the very rules that keep it from escaping.
 func (a *App) RemoveApp(name string) (ViewState, error) {
+	a.launchMu.Lock()
+	defer a.launchMu.Unlock()
 	a.mu.Lock()
 	proc := a.managed[name]
+	var target *config.App
+	for _, app := range a.cfg.Apps {
+		if app.Name == name {
+			copy := app
+			target = &copy
+			break
+		}
+	}
 	a.mu.Unlock()
 
 	if proc != nil {
@@ -143,6 +173,11 @@ func (a *App) RemoveApp(name string) (ViewState, error) {
 		a.mu.Lock()
 		delete(a.managed, name)
 		a.mu.Unlock()
+	}
+	if target != nil {
+		if err := ensureAppStopped(*target); err != nil {
+			return a.GetState(), err
+		}
 	}
 
 	a.mu.Lock()
@@ -159,6 +194,17 @@ func (a *App) RemoveApp(name string) (ViewState, error) {
 	a.mu.Unlock()
 	a.reconcile()
 	return a.GetState(), nil
+}
+
+func ensureAppStopped(app config.App) error {
+	alive, err := engine.LivePathsChecked(engine.GuardPaths(app, 3))
+	if err != nil {
+		return fmt.Errorf("无法确认 %s 的进程状态，已保留防护: %w", app.Name, err)
+	}
+	if len(alive) > 0 {
+		return fmt.Errorf("%s 或其辅助进程仍在运行，请先正常关闭后再移除或停用", app.Name)
+	}
+	return nil
 }
 
 // gracefulStop requests a normal close and waits for the process to exit.
@@ -339,6 +385,47 @@ func (a *App) RunningApps() []string {
 }
 
 // ---- nodes ----
+
+// AvailableDedicatedNodes reads node names without exporting credentials.
+// A returned node is a candidate, not proof that it is reachable or protected.
+func (a *App) AvailableDedicatedNodes() ([]mihomo.Node, error) {
+	cfg, err := a.vergeConfig()
+	if err != nil {
+		return nil, err
+	}
+	return mihomo.ListNodes(cfg)
+}
+
+// RememberDedicatedNode persists the requested node only. It does not switch
+// an active core or claim that any application is protected by that node.
+func (a *App) RememberDedicatedNode(name string) error {
+	nodes, err := a.AvailableDedicatedNodes()
+	if err != nil {
+		return err
+	}
+	found := false
+	for _, node := range nodes {
+		if node.Name == name {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return fmt.Errorf("指定节点不可用")
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.configBroken {
+		return fmt.Errorf("配置异常，拒绝保存节点")
+	}
+	old := a.cfg.DedicatedNode
+	a.cfg.DedicatedNode = name
+	if err = a.store.Save(a.cfg); err != nil {
+		a.cfg.DedicatedNode = old
+		return fmt.Errorf("保存节点失败: %w", err)
+	}
+	return nil
+}
 
 // GetNodeGroup re-reads the dedicated group and publishes it.
 func (a *App) GetNodeGroup() ViewState {
@@ -759,13 +846,17 @@ func scheduledTaskExists(name string) bool {
 // because deleting them would turn a blocked application into one with
 // unrestricted network access.
 func (a *App) Quit() error {
+	a.launchMu.Lock()
+	defer a.launchMu.Unlock()
 	hosted := a.hostedNames()
 	if len(hosted) > 0 {
 		return fmt.Errorf("仍有受管应用在运行（%s）。请先保存工作并正常关闭它们，再退出。防火墙规则已保留。",
 			strings.Join(hosted, "、"))
 	}
-	a.shutdown()
-	return nil
+	if err := a.ensureNoProtectedProcesses(); err != nil {
+		return err
+	}
+	return a.shutdown()
 }
 
 // ForceQuit is the confirmed path.
@@ -777,6 +868,8 @@ func (a *App) Quit() error {
 // Exiting anyway while a blocked process survived would leave that process with
 // no guard and no relay - the worst of both states.
 func (a *App) ForceQuit() error {
+	a.launchMu.Lock()
+	defer a.launchMu.Unlock()
 	a.mu.Lock()
 	procs := make([]*launcher.Process, 0, len(a.managed))
 	for _, p := range a.managed {
@@ -794,17 +887,34 @@ func (a *App) ForceQuit() error {
 	// Verify against the process table, not the bookkeeping: a process that
 	// ignored the close request is still running even though a handle says it
 	// was asked to stop.
-	if alive := engine.LivePaths(a.guardPaths()); len(alive) > 0 {
-		names := make([]string, 0, len(alive))
-		for _, p := range alive {
-			names = append(names, filepath.Base(p))
-		}
-		return fmt.Errorf("受管进程仍在运行（%s），已取消退出并保留防火墙规则。请先保存工作并正常关闭。",
-			strings.Join(names, "、"))
+	if err := a.ensureNoProtectedProcesses(); err != nil {
+		return err
 	}
 
-	a.shutdown()
-	return nil
+	return a.shutdown()
+}
+
+func (a *App) ensureNoProtectedProcesses() error {
+	a.mu.Lock()
+	cfg := *a.cfg
+	cfg.Apps = append([]config.App(nil), a.cfg.Apps...)
+	a.mu.Unlock()
+	// A disabled entry may still have a persistent rule from an earlier run.
+	for i := range cfg.Apps {
+		cfg.Apps[i].Enabled = true
+	}
+	alive, err := engine.LivePathsChecked(managedPaths(&cfg))
+	if err != nil {
+		return fmt.Errorf("无法确认受管进程状态，已取消退出并保留防护: %w", err)
+	}
+	if len(alive) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(alive))
+	for _, p := range alive {
+		names = append(names, filepath.Base(p))
+	}
+	return fmt.Errorf("受管进程仍在运行（%s），已取消退出并保留防火墙规则。请先保存工作并正常关闭。", strings.Join(names, "、"))
 }
 
 // hostedNames returns the applications ProcCage is currently hosting.
@@ -823,19 +933,38 @@ func (a *App) hostedNames() []string {
 // Both callers have already established that no managed process is alive, which
 // is what makes removing the guard rules safe. A process that outlives a close
 // request never reaches here, so its rules are never deleted underneath it.
-func (a *App) shutdown() {
+func (a *App) shutdown() error {
 	if !a.closing.CompareAndSwap(false, true) {
-		return
+		return nil
+	}
+	a.refreshMu.Lock()
+	a.dedicatedMu.Lock()
+	coreErr := a.dedicated.Stop()
+	if coreErr == nil {
+		a.dedicatedPort = 0
+		a.dedicatedNode = ""
+	}
+	a.dedicatedMu.Unlock()
+	if coreErr != nil {
+		a.refreshMu.Unlock()
+		a.closing.Store(false)
+		return fmt.Errorf("停止专用核心失败，已取消退出: %w", coreErr)
+	}
+	// Do not report a successful exit or tear down the relay when cleanup
+	// failed. Some rules may already have been removed, so their state is unknown.
+	if err := a.firewall.RemoveAll(); err != nil {
+		a.refreshMu.Unlock()
+		a.closing.Store(false)
+		return fmt.Errorf("清理防火墙规则失败，已取消退出: %w", err)
 	}
 	close(a.stopCh)
-
 	a.applyMu.Lock()
 	if a.relay != nil {
 		_ = a.relay.Stop()
 		a.relay = nil
 	}
-	_ = a.firewall.RemoveAll()
 	a.applyMu.Unlock()
+	a.refreshMu.Unlock()
 
 	a.mu.Lock()
 	a.managed = map[string]*launcher.Process{}
@@ -850,12 +979,14 @@ func (a *App) shutdown() {
 	if a.ctx != nil {
 		runtime.Quit(a.ctx)
 	}
+	return nil
 }
 
 // ConfigPath 返回配置文件路径
 func (a *App) ConfigPath() string {
 	return a.store.Path()
 }
+
 // discoveryRunning wraps discovery.Running so api.go does not need the import
 // in two places.
 func discoveryRunning() []config.App { return discovery.Running() }

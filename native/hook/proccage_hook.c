@@ -3,7 +3,7 @@
 // Hooks, using MinHook (inline / export-entry hooks, NOT IAT):
 //   * ConnectEx      - the path Go's net.Dial actually uses on Windows
 //   * connect        - the classic path, kept for coverage
-//   * GetAddrInfoW   - DNS, so lookups never reach the system resolver
+//   * GetAddrInfoW   - one DNS entry point; other resolvers require coverage
 //   * CreateProcessW - child processes inherit the injection
 //
 // Why inline and not IAT: Go does not list ws2_32 functions in its PE import
@@ -19,6 +19,9 @@
 // ConnectEx run so the overlapped I/O stays native. The relay performs the
 // upstream SOCKS5 handshake out of band.
 
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -77,6 +80,7 @@ typedef struct {
 static SharedState *g_state = NULL;
 static HANDLE       g_map   = NULL;
 static HMODULE      g_self  = NULL;
+static BOOL         g_lockReady = FALSE;
 
 /* Two locks, both required, always taken in this order:
  *
@@ -131,6 +135,12 @@ typedef INT (WSAAPI *PFN_GetAddrInfoW)(
     PCWSTR pNodeName, PCWSTR pServiceName,
     const ADDRINFOW *pHints, PADDRINFOW *ppResult);
 
+typedef INT (WSAAPI *PFN_GetAddrInfoExW)(
+    PCWSTR name, PCWSTR service, DWORD nameSpace, LPGUID nspId,
+    const ADDRINFOEXW *hints, PADDRINFOEXW *result, PTIMEVAL timeout,
+    LPOVERLAPPED overlapped, LPLOOKUPSERVICE_COMPLETION_ROUTINE completion,
+    LPHANDLE nameHandle);
+
 typedef int (WSAAPI *PFN_WSAIoctl)(
     SOCKET s, DWORD dwIoControlCode, LPVOID lpvInBuffer, DWORD cbInBuffer,
     LPVOID lpvOutBuffer, DWORD cbOutBuffer, LPDWORD lpcbBytesReturned,
@@ -154,6 +164,10 @@ typedef int (WSAAPI *PFN_WSASendTo)(
 typedef DNS_STATUS (WINAPI *PFN_DnsQuery_W)(
     PCWSTR pszName, WORD wType, DWORD Options,
     PVOID pExtra, PDNS_RECORDW *ppQueryResultsSet, PVOID *pReserved);
+
+typedef DNS_STATUS (WINAPI *PFN_DnsQuery_A)(
+    PCSTR name, WORD type, DWORD options,
+    PVOID extra, PDNS_RECORDA *results, PVOID *reserved);
 
 /* This MinGW windns.h ships DNS_QUERY_RESULT but not DNS_QUERY_REQUEST, so the
    request structure is declared here. The size assertion below turns a
@@ -192,11 +206,14 @@ typedef BOOL (WINAPI *PFN_CreateProcessW)(
 static PFN_ConnectEx      g_origConnectEx     = NULL;
 static PFN_connect        g_origConnect       = NULL;
 static PFN_GetAddrInfoW   g_origGetAddrInfoW  = NULL;
+static PFN_GetAddrInfoExW g_origGetAddrInfoExW = NULL;
 static PFN_CreateProcessW g_origCreateProcessW = NULL;
 static PFN_WSAIoctl       g_origWSAIoctl      = NULL;
 static PFN_sendto         g_origSendTo        = NULL;
 static PFN_WSASendTo      g_origWSASendTo     = NULL;
 static PFN_DnsQuery_W     g_origDnsQueryW     = NULL;
+static PFN_DnsQuery_A     g_origDnsQueryA     = NULL;
+static PFN_DnsQuery_A     g_origDnsQueryUTF8  = NULL;
 static PFN_DnsQueryEx     g_origDnsQueryEx    = NULL;
 
 /* GUID of ConnectEx, as used by SIO_GET_EXTENSION_FUNCTION_POINTER. */
@@ -751,6 +768,7 @@ static PDNS_RECORDW buildFakeRecord(PCWSTR name, ULONG fake) {
     WCHAR *nameCopy;
     PDNS_RECORDW rec;
 
+    if (!g_origDnsRecordListFree) return NULL;
     while (name[chars]) chars++;
     chars++;
 
@@ -790,6 +808,46 @@ static BOOL wideToUtf8(PCWSTR w, char *out, int outLen) {
     return TRUE;
 }
 
+static DNS_STATUS WINAPI HookedDnsQueryA(
+    PCSTR name, WORD type, DWORD options, PVOID extra,
+    PDNS_RECORDA *results, PVOID *reserved)
+{
+    if (!name || !results) return g_origDnsQueryA(name, type, options, extra, results, reserved);
+    *results = NULL;
+    if (!g_origDnsRecordListFree || !g_state || !g_state->fakeDNS || type != DNS_TYPE_A || !name[0] || isIpLiteral(name)) return DNS_INFO_NO_RECORDS;
+    size_t len = 0;
+    for (; name[len]; len++) {
+        if (len >= 255 || (unsigned char)name[len] >= 128) return DNS_INFO_NO_RECORDS;
+    }
+    ULONG fake = fakeForHost(name);
+    if (!fake) return DNS_INFO_NO_RECORDS;
+    PDNS_RECORDA rec = (PDNS_RECORDA)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(DNS_RECORDA));
+    if (!rec) return DNS_INFO_NO_RECORDS;
+    char *copy = (char *)HeapAlloc(GetProcessHeap(), 0, len + 1);
+    if (!copy) { HeapFree(GetProcessHeap(), 0, rec); return DNS_INFO_NO_RECORDS; }
+    memcpy(copy, name, len + 1);
+    rec->pName = copy;
+    rec->wType = DNS_TYPE_A;
+    rec->wDataLength = sizeof(DNS_A_DATA);
+    rec->Flags.S.CharSet = DnsCharSetAnsi;
+    rec->dwTtl = 60;
+    rec->Data.A.IpAddress = fake;
+    if (!ownRecord((PDNS_RECORDW)rec)) { HeapFree(GetProcessHeap(), 0, copy); HeapFree(GetProcessHeap(), 0, rec); return DNS_INFO_NO_RECORDS; }
+    *results = rec;
+    hooklog("[hook] DnsQuery_A fake-record path");
+    return ERROR_SUCCESS;
+}
+
+static DNS_STATUS WINAPI HookedDnsQueryUTF8(
+    PCSTR name, WORD type, DWORD options, PVOID extra,
+    PDNS_RECORDA *results, PVOID *reserved)
+{
+    if (!name || !results) return g_origDnsQueryUTF8(name, type, options, extra, results, reserved);
+    DNS_STATUS status = HookedDnsQueryA(name, type, options, extra, results, reserved);
+    if (status == ERROR_SUCCESS && *results) (*results)->Flags.S.CharSet = DnsCharSetUtf8;
+    return status;
+}
+
 static DNS_STATUS WINAPI HookedDnsQueryW(
     PCWSTR pszName, WORD wType, DWORD Options,
     PVOID pExtra, PDNS_RECORDW *ppQueryResultsSet, PVOID *pReserved)
@@ -797,14 +855,13 @@ static DNS_STATUS WINAPI HookedDnsQueryW(
     char host[256];
     ULONG fake;
 
-    if (!g_state || !g_state->fakeDNS || !pszName || !ppQueryResultsSet) {
+    if (!pszName || !ppQueryResultsSet) {
         return g_origDnsQueryW(pszName, wType, Options, pExtra, ppQueryResultsSet, pReserved);
     }
-    if (!wideToUtf8(pszName, host, sizeof(host)) || host[0] == '\0' || isIpLiteral(host)) {
-        return g_origDnsQueryW(pszName, wType, Options, pExtra, ppQueryResultsSet, pReserved);
-    }
-
     *ppQueryResultsSet = NULL;
+    if (!g_state || !g_state->fakeDNS || !wideToUtf8(pszName, host, sizeof(host)) || host[0] == '\0' || isIpLiteral(host)) {
+        return DNS_INFO_NO_RECORDS;
+    }
 
     /* AAAA is refused rather than resolved when IPv6 is blocked, so the client
      * cannot pick a family the connect hook would only reject later. */
@@ -813,7 +870,7 @@ static DNS_STATUS WINAPI HookedDnsQueryW(
             hooklog("[hook] DnsQuery_W %s AAAA suppressed", host);
             return DNS_INFO_NO_RECORDS;
         }
-        return g_origDnsQueryW(pszName, wType, Options, pExtra, ppQueryResultsSet, pReserved);
+        return DNS_INFO_NO_RECORDS;
     }
 
     /* Every other type is refused instead of leaked. There is no way to
@@ -851,8 +908,14 @@ static DNS_STATUS WINAPI HookedDnsQueryEx(
     char host[256];
     ULONG fake;
 
-    if (!g_state || !g_state->fakeDNS || !pQueryRequest || !pQueryResults) {
+    if (!pQueryRequest || !pQueryResults) {
         return g_origDnsQueryEx(pQueryRequest, pQueryResults, pCancelHandle);
+    }
+
+    if (!g_state || !g_state->fakeDNS) {
+        pQueryResults->pQueryRecords = NULL;
+        pQueryResults->QueryStatus = DNS_INFO_NO_RECORDS;
+        return DNS_INFO_NO_RECORDS;
     }
 
     /* The asynchronous form delivers records through a completion callback this
@@ -865,7 +928,9 @@ static DNS_STATUS WINAPI HookedDnsQueryEx(
 
     if (!wideToUtf8(pQueryRequest->QueryName, host, sizeof(host)) || host[0] == '\0' ||
         isIpLiteral(host)) {
-        return g_origDnsQueryEx(pQueryRequest, pQueryResults, pCancelHandle);
+        pQueryResults->pQueryRecords = NULL;
+        pQueryResults->QueryStatus = DNS_INFO_NO_RECORDS;
+        return DNS_INFO_NO_RECORDS;
     }
 
     pQueryResults->pQueryRecords = NULL;
@@ -930,14 +995,23 @@ static INT WSAAPI HookedGetAddrInfoW(
 {
     char host[256] = {0};
     WCHAR fakeWide[32];
+    struct in_addr numeric4;
+    struct in6_addr numeric6;
 
-    if (!pNodeName || !g_state || !g_state->fakeDNS) {
+    if (!pNodeName) {
         return g_origGetAddrInfoW(pNodeName, pServiceName, pHints, ppResult);
     }
 
-    WideCharToMultiByte(CP_UTF8, 0, pNodeName, -1, host, sizeof(host) - 1, NULL, NULL);
-    if (host[0] == '\0' || isIpLiteral(host)) {
+    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, pNodeName, -1, host, sizeof(host), NULL, NULL) || host[0] == '\0') {
+        if (ppResult) *ppResult = NULL;
+        return WSAHOST_NOT_FOUND;
+    }
+    if (InetPtonW(AF_INET, pNodeName, &numeric4) == 1 || InetPtonW(AF_INET6, pNodeName, &numeric6) == 1) {
         return g_origGetAddrInfoW(pNodeName, pServiceName, pHints, ppResult);
+    }
+    if (!g_state || !g_state->fakeDNS) {
+        if (ppResult) *ppResult = NULL;
+        return WSAHOST_NOT_FOUND;
     }
 
     /* Resolve locally and return the fake address as a numeric literal.
@@ -983,6 +1057,45 @@ static INT WSAAPI HookedGetAddrInfoW(
     return g_origGetAddrInfoW(fakeWide, pServiceName, &hints, ppResult);
 }
 
+/* Resolve a synthetic numeric address synchronously even when the caller
+ * offers an OVERLAPPED. Immediate completion returns the result directly; the
+ * caller handles it without a later callback. This is still only one resolver
+ * entry point and does not establish complete DNS protection. */
+static INT WSAAPI HookedGetAddrInfoExW(
+    PCWSTR name, PCWSTR service, DWORD nameSpace, LPGUID nspId,
+    const ADDRINFOEXW *pHints, PADDRINFOEXW *result, PTIMEVAL timeout,
+    LPOVERLAPPED overlapped, LPLOOKUPSERVICE_COMPLETION_ROUTINE completion,
+    LPHANDLE nameHandle)
+{
+    char host[256] = {0};
+    WCHAR fakeWide[32];
+    struct in_addr ip4;
+    struct in6_addr ip6;
+    if (!name || InetPtonW(AF_INET, name, &ip4) == 1 || InetPtonW(AF_INET6, name, &ip6) == 1)
+        return g_origGetAddrInfoExW(name, service, nameSpace, nspId, pHints, result, timeout, overlapped, completion, nameHandle);
+    if (result) *result = NULL;
+    if (nameHandle) *nameHandle = NULL;
+    if (!g_state || !g_state->fakeDNS ||
+        WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name, -1, host, sizeof(host), NULL, NULL) == 0) {
+        WSASetLastError(WSAHOST_NOT_FOUND);
+        return WSAHOST_NOT_FOUND;
+    }
+    ULONG fake = fakeForHost(host);
+    if (!fake) { WSASetLastError(WSAHOST_NOT_FOUND); return WSAHOST_NOT_FOUND; }
+    _snwprintf(fakeWide, sizeof(fakeWide)/sizeof(fakeWide[0]), L"%u.%u.%u.%u",
+        (unsigned)((ntohl(fake)>>24)&0xFF), (unsigned)((ntohl(fake)>>16)&0xFF),
+        (unsigned)((ntohl(fake)>>8)&0xFF), (unsigned)(ntohl(fake)&0xFF));
+    fakeWide[(sizeof(fakeWide)/sizeof(fakeWide[0]))-1] = L'\0';
+    ADDRINFOEXW hints;
+    if (pHints) hints = *pHints; else memset(&hints, 0, sizeof(hints));
+    hints.ai_flags |= AI_NUMERICHOST;
+    if (hints.ai_family == AF_UNSPEC) hints.ai_family = AF_INET;
+    if (hints.ai_family != AF_INET) { WSASetLastError(WSAHOST_NOT_FOUND); return WSAHOST_NOT_FOUND; }
+    INT rc = g_origGetAddrInfoExW(fakeWide, service, nameSpace, nspId, &hints, result, timeout, NULL, NULL, NULL);
+    hooklog("[hook] GetAddrInfoExW immediate fake-address path (overlapped=%d result=%d)", overlapped != NULL, rc);
+    return rc;
+}
+
 /* Returns TRUE when the DLL is confirmed loaded in the child.
    A 32-bit child cannot load this 64-bit DLL, so it is reported as a failure
    and the caller must terminate it rather than let it run unprotected. */
@@ -1010,28 +1123,8 @@ static BOOL moduleLoadedInProcess(DWORD pid, const char *dllName) {
     return found;
 }
 
-static BOOL injectIntoChild(HANDLE hProcess, DWORD pid) {
-    HMODULE self = g_self;
-    if (!self) return FALSE;
-
-    /* Refuse 32-bit children explicitly: the PoC ships only hook64.dll. */
-    typedef BOOL (WINAPI *PFN_IsWow64Process2)(HANDLE, USHORT *, USHORT *);
-    PFN_IsWow64Process2 isWow64Process2 =
-        (PFN_IsWow64Process2)GetProcAddress(GetModuleHandleA("kernel32.dll"), "IsWow64Process2");
-    if (isWow64Process2) {
-        USHORT processMachine = 0, nativeMachine = 0;
-        if (isWow64Process2(hProcess, &processMachine, &nativeMachine)) {
-            if (processMachine == IMAGE_FILE_MACHINE_I386) {
-                hooklog("[hook] inject: child pid=%lu is 32-bit, no hook32.dll; refusing", pid);
-                return FALSE;
-            }
-        }
-    }
-
-    char dllPath[MAX_PATH];
-    GetModuleFileNameA(self, dllPath, MAX_PATH);
-
-    SIZE_T len = strlen(dllPath) + 1;
+static BOOL loadChildModule(HANDLE hProcess, DWORD pid, const WCHAR *dllPath, const char *base) {
+    SIZE_T len = (wcslen(dllPath) + 1) * sizeof(WCHAR);
     LPVOID remote = VirtualAllocEx(hProcess, NULL, len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!remote) {
         hooklog("[hook] inject: VirtualAllocEx failed pid=%lu err=%lu", pid, GetLastError());
@@ -1044,7 +1137,7 @@ static BOOL injectIntoChild(HANDLE hProcess, DWORD pid) {
     }
     HMODULE k32 = GetModuleHandleA("kernel32.dll");
     LPTHREAD_START_ROUTINE loader =
-        (LPTHREAD_START_ROUTINE)GetProcAddress(k32, "LoadLibraryA");
+        (LPTHREAD_START_ROUTINE)GetProcAddress(k32, "LoadLibraryW");
     HANDLE hRemote = CreateRemoteThread(hProcess, NULL, 0, loader, remote, 0, NULL);
     if (!hRemote) {
         hooklog("[hook] inject: CreateRemoteThread failed pid=%lu err=%lu", pid, GetLastError());
@@ -1058,20 +1151,47 @@ static BOOL injectIntoChild(HANDLE hProcess, DWORD pid) {
      * hooked and resumed unprotected. */
     DWORD wait = WaitForSingleObject(hRemote, 10000);
     CloseHandle(hRemote);
-    VirtualFreeEx(hProcess, remote, 0, MEM_RELEASE);
     if (wait != WAIT_OBJECT_0) {
-        hooklog("[hook] inject: LoadLibraryA wait=%lu in pid=%lu; refusing", wait, pid);
+        /* The remote thread may still read its argument. Terminate only this
+         * newly created suspended child before releasing that memory. */
+        TerminateProcess(hProcess, 1);
+        if (WaitForSingleObject(hProcess, 5000) == WAIT_OBJECT_0)
+            VirtualFreeEx(hProcess, remote, 0, MEM_RELEASE);
+        hooklog("[hook] inject: LoadLibraryW wait=%lu in pid=%lu; refusing", wait, pid);
         return FALSE;
     }
+    VirtualFreeEx(hProcess, remote, 0, MEM_RELEASE);
 
-    const char *base = strrchr(dllPath, '\\');
-    base = base ? base + 1 : dllPath;
     if (!moduleLoadedInProcess(pid, base)) {
         hooklog("[hook] inject: %s not present in pid=%lu after load; refusing", base, pid);
         return FALSE;
     }
     hooklog("[hook] inject: verified %s in child pid=%lu", base, pid);
     return TRUE;
+}
+
+static BOOL injectIntoChild(HANDLE hProcess, DWORD pid) {
+    HMODULE self = g_self;
+    if (!self) return FALSE;
+    typedef BOOL (WINAPI *PFN_IsWow64Process2)(HANDLE, USHORT *, USHORT *);
+    PFN_IsWow64Process2 isWow64Process2 =
+        (PFN_IsWow64Process2)GetProcAddress(GetModuleHandleA("kernel32.dll"), "IsWow64Process2");
+    if (isWow64Process2) {
+        USHORT processMachine = 0, nativeMachine = 0;
+        if (isWow64Process2(hProcess, &processMachine, &nativeMachine) && processMachine == IMAGE_FILE_MACHINE_I386) return FALSE;
+    }
+    WCHAR dnsPath[MAX_PATH], dllPath[MAX_PATH];
+    UINT n = GetSystemDirectoryW(dnsPath, MAX_PATH);
+    if (!n || n >= MAX_PATH - 12) return FALSE;
+    wcscat(dnsPath, L"\\dnsapi.dll");
+    if (!loadChildModule(hProcess, pid, dnsPath, "dnsapi.dll")) return FALSE;
+    n = GetModuleFileNameW(self, dllPath, MAX_PATH);
+    if (!n || n >= MAX_PATH) return FALSE;
+    const WCHAR *baseWide = wcsrchr(dllPath, L'\\');
+    baseWide = baseWide ? baseWide + 1 : dllPath;
+    char base[MAX_PATH];
+    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, baseWide, -1, base, sizeof(base), NULL, NULL)) return FALSE;
+    return loadChildModule(hProcess, pid, dllPath, base);
 }
 
 static BOOL WINAPI HookedCreateProcessW(
@@ -1150,13 +1270,8 @@ static BOOL installHooks(void) {
 
     HMODULE ws2 = GetModuleHandleA("ws2_32.dll");
     if (!ws2) {
-        /* Without ws2_32 there is nothing network-facing to redirect. The
-         * CreateProcessW hook above still stands, so a child cannot slip out
-         * unhooked and reach the network on its own. */
-        hooklog("[hook] ws2_32 not loaded; network hooks skipped");
-        st = installed > 0 ? MH_EnableHook(MH_ALL_HOOKS) : MH_ERROR_NOT_CREATED;
-        hooklog("[hook] MH_EnableHook: %s", MH_StatusToString(st));
-        return st == MH_OK;
+        hooklog("[hook] ws2_32 not loaded; refusing incomplete protection");
+        return FALSE;
     }
 
     /* ConnectEx is NOT a DLL export. Intercept WSAIoctl and swap the pointer
@@ -1184,6 +1299,13 @@ static BOOL installHooks(void) {
         if (st == MH_OK) installed++;
     }
 
+    void *pGAIEx = (void *)GetProcAddress(ws2, "GetAddrInfoExW");
+    if (pGAIEx) {
+        st = MH_CreateHook(pGAIEx, (LPVOID)&HookedGetAddrInfoExW, (LPVOID *)&g_origGetAddrInfoExW);
+        hooklog("[hook] MH_CreateHook GetAddrInfoExW: %s", MH_StatusToString(st));
+        if (st == MH_OK) installed++;
+    }
+
     void *pSendTo = (void *)GetProcAddress(ws2, "sendto");
     if (pSendTo) {
         st = MH_CreateHook(pSendTo, (LPVOID)&HookedSendTo, (LPVOID *)&g_origSendTo);
@@ -1198,11 +1320,23 @@ static BOOL installHooks(void) {
         if (st == MH_OK) installed++;
     }
 
-    /* dnsapi is hooked only if it is already resident. It is usually pulled in
-     * by ws2_32!/dnsapi consumers, and when it is absent the DnsQuery paths are
-     * simply not taken by the application, so skipping is safe. */
+    /* This only covers dnsapi when it is already resident. A later load can
+     * call these APIs without interception. Skipping is an unprotected gap,
+     * not evidence that the application will never take these paths. */
     HMODULE dnsapi = GetModuleHandleA("dnsapi.dll");
     if (dnsapi) {
+		void *pDQU = (void *)GetProcAddress(dnsapi, "DnsQuery_UTF8");
+		if (pDQU) {
+			st = MH_CreateHook(pDQU, (LPVOID)&HookedDnsQueryUTF8, (LPVOID *)&g_origDnsQueryUTF8);
+			hooklog("[hook] MH_CreateHook DnsQuery_UTF8: %s", MH_StatusToString(st));
+			if (st == MH_OK) installed++;
+		}
+		void *pDQA = (void *)GetProcAddress(dnsapi, "DnsQuery_A");
+		if (pDQA) {
+			st = MH_CreateHook(pDQA, (LPVOID)&HookedDnsQueryA, (LPVOID *)&g_origDnsQueryA);
+			hooklog("[hook] MH_CreateHook DnsQuery_A: %s", MH_StatusToString(st));
+			if (st == MH_OK) installed++;
+		}
         void *pDQW = (void *)GetProcAddress(dnsapi, "DnsQuery_W");
         if (pDQW) {
             st = MH_CreateHook(pDQW, (LPVOID)&HookedDnsQueryW, (LPVOID *)&g_origDnsQueryW);
@@ -1232,7 +1366,9 @@ static BOOL installHooks(void) {
 
     st = MH_EnableHook(MH_ALL_HOOKS);
     hooklog("[hook] MH_EnableHook: %s (installed=%d)", MH_StatusToString(st), installed);
-    return st == MH_OK;
+    /* Twelve named hooks are required by this experimental path. This still
+     * does not cover every Windows resolver or child creation mechanism. */
+    return st == MH_OK && installed == 12;
 }
 
 static void uninstallHooks(void) {
@@ -1249,6 +1385,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
         g_self = (HMODULE)hinst;
         DisableThreadLibraryCalls(hinst);
         InitializeCriticalSection(&g_lock);
+        g_lockReady = TRUE;
 
         g_map = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, MAP_NAME);
         if (!g_map) g_map = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL,
@@ -1279,15 +1416,27 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
                  GetCurrentProcessId(), g_state->relayPort, g_state->relayReady,
                  (void *)g_mutex);
         }
-        installHooks();
+        if (!g_state || !g_mutex || !installHooks()) {
+            hooklog("[hook] initialization incomplete; refusing module load");
+            uninstallHooks();
+            if (g_state) UnmapViewOfFile(g_state);
+            if (g_map) CloseHandle(g_map);
+            if (g_mutex) CloseHandle(g_mutex);
+            g_state = NULL; g_map = NULL; g_mutex = NULL;
+            DeleteCriticalSection(&g_lock);
+            g_lockReady = FALSE;
+            return FALSE;
+        }
         break;
     }
     case DLL_PROCESS_DETACH:
+        if (!g_lockReady) break;
         uninstallHooks();
         if (g_state) UnmapViewOfFile(g_state);
         if (g_map) CloseHandle(g_map);
         if (g_mutex) CloseHandle(g_mutex);
         DeleteCriticalSection(&g_lock);
+        g_lockReady = FALSE;
         break;
     }
     return TRUE;

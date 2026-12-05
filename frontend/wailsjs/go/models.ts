@@ -49,6 +49,26 @@ export namespace main {
 	        this.canStop = source["canStop"];
 	    }
 	}
+	export class DedicatedStatus {
+	    node: string;
+	    port: number;
+	    processRunning: boolean;
+	    listenerOwned: boolean;
+	    exitIP: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new DedicatedStatus(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.node = source["node"];
+	        this.port = source["port"];
+	        this.processRunning = source["processRunning"];
+	        this.listenerOwned = source["listenerOwned"];
+	        this.exitIP = source["exitIP"];
+	    }
+	}
 	export class EgressView {
 	    ip: string;
 	    region: string;
@@ -192,6 +212,25 @@ export namespace main {
 		    }
 		    return a;
 		}
+	}
+
+}
+
+export namespace mihomo {
+	
+	export class Node {
+	    name: string;
+	    type: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new Node(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.name = source["name"];
+	        this.type = source["type"];
+	    }
 	}
 
 }

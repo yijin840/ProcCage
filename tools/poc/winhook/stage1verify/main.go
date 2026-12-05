@@ -36,6 +36,7 @@ func main() {
 	wait := flag.Duration("wait", 20*time.Second, "how long to let the target run")
 	args := flag.String("args", "", "target arguments, space separated")
 	logPath := flag.String("log", "", "write findings to this file as well")
+	dllPath := flag.String("dll", filepath.Join("build", "bin", "bin", "hook64.dll"), "hook DLL to test")
 	flag.Parse()
 	if *target == "" {
 		fmt.Fprintln(os.Stderr, "usage: stage1verify -exe <program> [-args ...]")
@@ -65,8 +66,7 @@ func main() {
 	defer func() { _ = r.Stop() }()
 	fmt.Fprintf(out, "[stage1] relay :%d dns :%d -> %s\n", r.Port(), r.DNSPort(), *upstream)
 
-	dll := filepath.Join("build", "bin", "bin", "hook64.dll")
-	l, err := launcher.New(dll)
+	l, err := launcher.New(*dllPath)
 	if err != nil {
 		fatal("launcher: %v", err)
 	}

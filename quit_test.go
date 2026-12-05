@@ -1,12 +1,65 @@
 package main
 
 import (
+	"errors"
+	"os"
 	"strings"
 	"testing"
 
 	"ProcCage/internal/config"
 	"ProcCage/internal/launcher"
 )
+
+func TestQuitReportsFirewallCleanupFailure(t *testing.T) {
+	a := &App{cfg: &config.AppConfig{}, managed: map[string]*launcher.Process{}, firewall: &fakeFirewall{removeErr: errors.New("test cleanup failure")}, stopCh: make(chan struct{})}
+	if err := a.Quit(); err == nil {
+		t.Fatal("quit reported success despite cleanup failure")
+	}
+	if a.closing.Load() {
+		t.Fatal("failed cleanup left app marked as closing")
+	}
+	select {
+	case <-a.stopCh:
+		t.Fatal("failed cleanup stopped app")
+	default:
+	}
+}
+
+func TestQuitRetainsRulesWhenConfiguredProcessIsRunning(t *testing.T) {
+	path, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &App{cfg: &config.AppConfig{Apps: []config.App{{Name: "current", ExePath: path, Enabled: true}}}, managed: map[string]*launcher.Process{}, firewall: &fakeFirewall{}, stopCh: make(chan struct{})}
+	if err = a.Quit(); err == nil {
+		t.Fatal("quit removed protection while a configured executable was alive")
+	}
+	if a.closing.Load() {
+		t.Fatal("refused quit marked app as closing")
+	}
+}
+
+func TestDisableAndRemoveRetainRulesWhileProcessIsRunning(t *testing.T) {
+	path, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeFirewall{}
+	a := &App{cfg: &config.AppConfig{Apps: []config.App{{Name: "current", ExePath: path, Enabled: true}}}, managed: map[string]*launcher.Process{}, firewall: f, stopCh: make(chan struct{})}
+	a.ToggleApp("current", false)
+	if !a.cfg.Apps[0].Enabled {
+		t.Fatal("disabled a running protected process")
+	}
+	if _, err = a.RemoveApp("current"); err == nil {
+		t.Fatal("removed a running protected process")
+	}
+	if len(a.cfg.Apps) != 1 {
+		t.Fatal("removed its configuration")
+	}
+	if _, _, removed := f.counters(); removed != 0 {
+		t.Fatal("removed firewall rules")
+	}
+}
 
 // A quit attempt with a hosted application must be refused, not silently
 // degrade into an exit that deletes the rules protecting it. The refusal is
