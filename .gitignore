@@ -23,6 +23,11 @@ bin/
 *.pbprofile
 *.sys
 *.log
+# Local Mihomo experiment data can contain node credentials.
+tools/verify_path/*.yaml
+tools/verify_path/*.yml
+tools/verify_path/*.db
+tools/verify_path/*.zip
 
 # Environment / editor
 .env

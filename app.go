@@ -55,14 +55,14 @@ const (
 // AppView is one row of the application list, with the single primary action
 // the UI should offer.
 type AppView struct {
-	Name      string          `json:"name"`
-	ExePath   string          `json:"exePath"`
-	Enabled   bool            `json:"enabled"`
-	State     AppRuntimeState `json:"state"`
+	Name    string          `json:"name"`
+	ExePath string          `json:"exePath"`
+	Enabled bool            `json:"enabled"`
+	State   AppRuntimeState `json:"state"`
 	// Icon is a PNG data URI extracted from the executable, empty when the
 	// extraction failed and the UI must draw a neutral default instead.
-	Icon string `json:"icon"`
-	StateText string          `json:"stateText"`
+	Icon      string `json:"icon"`
+	StateText string `json:"stateText"`
 	// Action is the single primary button: "start" or "restart".
 	Action  string `json:"action"`
 	CanStop bool   `json:"canStop"`
@@ -145,22 +145,26 @@ type ViewState struct {
 
 // App 是绑定到前端的后端对象
 type App struct {
-	ctx       context.Context
-	mu        sync.Mutex
-	applyMu   sync.Mutex
-	refreshMu sync.Mutex
-	egressMu  sync.Mutex
-	launchMu  sync.Mutex
-	cfgDir    string
-	binDir    string
-	store     *config.Store
-	cfg       *config.AppConfig
-	relay     *relay.Relay
-	launcher  *launcher.Launcher
-	firewall  guardFirewall
-	tray      *tray.Tray
-	state     ViewState
-	lastIP    string
+	ctx           context.Context
+	mu            sync.Mutex
+	applyMu       sync.Mutex
+	refreshMu     sync.Mutex
+	egressMu      sync.Mutex
+	launchMu      sync.Mutex
+	dedicatedMu   sync.Mutex
+	dedicated     mihomo.DedicatedCore
+	dedicatedPort int
+	dedicatedNode string
+	cfgDir        string
+	binDir        string
+	store         *config.Store
+	cfg           *config.AppConfig
+	relay         *relay.Relay
+	launcher      *launcher.Launcher
+	firewall      guardFirewall
+	tray          *tray.Tray
+	state         ViewState
+	lastIP        string
 
 	driftLatched bool
 	// relayUpstream records the port the running relay dials, so egress samples
@@ -168,8 +172,8 @@ type App struct {
 	relayUpstream int
 	// verifySeq counts channel verifications. A sample that started before a
 	// switch is discarded rather than published as the new exit.
-	verifySeq atomic.Int64
-	stopCh    chan struct{}
+	verifySeq  atomic.Int64
+	stopCh     chan struct{}
 	winVisible atomic.Bool
 	closing    atomic.Bool
 	// managed tracks the processes ProcCage launched.
@@ -691,6 +695,9 @@ func (a *App) refresh() {
 func (a *App) reconcile() {
 	a.refreshMu.Lock()
 	defer a.refreshMu.Unlock()
+	if a.closing.Load() {
+		return
+	}
 
 	a.mu.Lock()
 	cfgCopy := *a.cfg
@@ -806,6 +813,14 @@ func (a *App) reconcile() {
 	case !egress.ok:
 		allow = false
 		gateReason = egress.reason
+	}
+	// The legacy hook does not cover all resolver entry points or late-loaded
+	// DNS APIs. A passing port/routing check cannot establish DNS protection.
+	// Keep the launch gate closed until a complete application-specific path
+	// has been implemented and verified.
+	if allow {
+		allow = false
+		gateReason = "应用 DNS 保护尚未验证，已拒绝启动"
 	}
 
 	// Only act on a transition. A periodic refresh with everything still valid
@@ -1121,6 +1136,7 @@ func (a *App) Refresh() ViewState {
 	a.refresh()
 	return a.GetState()
 }
+
 // iconForPath returns the cached icon data URI, tolerating an uninitialised
 // library so a zero App still renders rows.
 func (a *App) iconForPath(exePath string) string {

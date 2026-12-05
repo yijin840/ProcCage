@@ -10,6 +10,10 @@ export function ApplyNode() {
   return window['go']['main']['App']['ApplyNode']();
 }
 
+export function AvailableDedicatedNodes() {
+  return window['go']['main']['App']['AvailableDedicatedNodes']();
+}
+
 export function CleanResiduals() {
   return window['go']['main']['App']['CleanResiduals']();
 }
@@ -38,8 +42,16 @@ export function ForceQuit() {
   return window['go']['main']['App']['ForceQuit']();
 }
 
+export function GetDedicatedStatus() {
+  return window['go']['main']['App']['GetDedicatedStatus']();
+}
+
 export function GetNodeGroup() {
   return window['go']['main']['App']['GetNodeGroup']();
+}
+
+export function GetRememberedDedicatedNode() {
+  return window['go']['main']['App']['GetRememberedDedicatedNode']();
 }
 
 export function GetState() {
@@ -78,6 +90,10 @@ export function RelockIP() {
   return window['go']['main']['App']['RelockIP']();
 }
 
+export function RememberDedicatedNode(arg1) {
+  return window['go']['main']['App']['RememberDedicatedNode'](arg1);
+}
+
 export function RemoveApp(arg1) {
   return window['go']['main']['App']['RemoveApp'](arg1);
 }
@@ -98,8 +114,16 @@ export function SetConfig(arg1) {
   return window['go']['main']['App']['SetConfig'](arg1);
 }
 
+export function StartDedicatedNode(arg1) {
+  return window['go']['main']['App']['StartDedicatedNode'](arg1);
+}
+
 export function StopApp(arg1) {
   return window['go']['main']['App']['StopApp'](arg1);
+}
+
+export function StopDedicatedNode() {
+  return window['go']['main']['App']['StopDedicatedNode']();
 }
 
 export function ToggleApp(arg1, arg2) {

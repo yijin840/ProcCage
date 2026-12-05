@@ -1,11 +1,41 @@
 package fallback
 
 import (
+	"encoding/json"
 	"errors"
+	"os"
 	"strings"
 	"sync"
 	"testing"
 )
+
+func TestRemoveAllRetainsActualRuleForRunningProcess(t *testing.T) {
+	path, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal([]string{path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	removed := false
+	f := newWithRunner(func(_ string, args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		if strings.Contains(joined, "ConvertTo-Json -InputObject") {
+			return data, nil
+		}
+		if strings.Contains(joined, "Remove-NetFirewallRule") {
+			removed = true
+		}
+		return nil, nil
+	})
+	if err = f.RemoveAll(); err == nil {
+		t.Fatal("accepted cleanup for running rule target")
+	}
+	if removed {
+		t.Fatal("issued rule deletion for running target")
+	}
+}
 
 // stubRunner records commands and returns scripted results. It also remembers
 // rules that were added, so "show rule" behaves the way Windows does after an
@@ -23,6 +53,8 @@ func (s *stubRunner) run(name string, args ...string) ([]byte, error) {
 
 	joined := name + " " + strings.Join(args, " ")
 	switch {
+	case strings.Contains(joined, "ConvertTo-Json -InputObject"):
+		return []byte("[]"), nil
 	case strings.Contains(joined, "show rule"):
 		for rule := range s.existing {
 			if strings.Contains(joined, rule) {

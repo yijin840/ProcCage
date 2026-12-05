@@ -2,11 +2,13 @@ package fallback
 
 import (
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"sync"
 
+	"ProcCage/internal/engine"
 	"ProcCage/internal/winexec"
 )
 
@@ -127,10 +129,31 @@ func (f *Firewall) pruneLocked(keep map[string]bool) error {
 	if len(keepList) > 0 {
 		keepExpr = "@(" + strings.Join(keepList, ",") + ")"
 	}
+	// Enumerate the actual rules about to be removed, including remnants not
+	// represented in the current configuration. A name prefix alone is not
+	// ownership proof, and an unknown or live executable must keep its guard.
+	inspect := "$ErrorActionPreference='Stop';[Console]::OutputEncoding=New-Object System.Text.UTF8Encoding $false;$keep=" + keepExpr + ";" +
+		"$rules=@(Get-NetFirewallRule -PolicyStore PersistentStore -ErrorAction Stop | Where-Object { ($_.DisplayName -like '" + guardPrefix + "*' -or $_.DisplayName -like '" + legacyPrefix + "*') -and $_.DisplayName -notin $keep });" +
+		"$paths=@(foreach($r in $rules){if($r.Description -notlike '" + ownerTag + "*'){throw 'Unverified rule ownership'};$f=@($r | Get-NetFirewallApplicationFilter -ErrorAction Stop);if($f.Count -ne 1 -or -not $f[0].Program -or $f[0].Program -eq 'Any'){throw 'Unknown protected executable'};[string]$f[0].Program});ConvertTo-Json -InputObject $paths -Compress"
+	data, err := f.exec("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", inspect)
+	if err != nil {
+		return fmt.Errorf("无法确认待清理规则的范围: %w", err)
+	}
+	var paths []string
+	if err = json.Unmarshal(data, &paths); err != nil {
+		return errors.New("无法解析待清理规则的范围")
+	}
+	live, err := engine.LivePathsChecked(paths)
+	if err != nil {
+		return fmt.Errorf("无法确认受保护进程状态: %w", err)
+	}
+	if len(live) > 0 {
+		return fmt.Errorf("受保护进程仍在运行，已保留规则: %s", strings.Join(live, ", "))
+	}
 	script := "$keep=" + keepExpr + ";" +
-		"Get-NetFirewallRule -DisplayName '" + guardPrefix + "*' -ErrorAction SilentlyContinue |" +
+		"Get-NetFirewallRule -PolicyStore PersistentStore -DisplayName '" + guardPrefix + "*' -ErrorAction SilentlyContinue |" +
 		" Where-Object { $_.DisplayName -notin $keep } | Remove-NetFirewallRule -ErrorAction Stop;" +
-		"Get-NetFirewallRule -DisplayName '" + legacyPrefix + "*' -ErrorAction SilentlyContinue |" +
+		"Get-NetFirewallRule -PolicyStore PersistentStore -DisplayName '" + legacyPrefix + "*' -ErrorAction SilentlyContinue |" +
 		" Remove-NetFirewallRule -ErrorAction Stop"
 	out, err := f.exec("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script)
 	if err != nil && !strings.Contains(string(out), "No MSFT_NetFirewallRule") {

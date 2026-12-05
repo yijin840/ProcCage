@@ -3,6 +3,10 @@ package launcher
 import (
 	"errors"
 	"fmt"
+	"runtime"
+	"sort"
+	"strings"
+	"unicode/utf16"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -107,6 +111,10 @@ func interactiveUserToken() (windows.Token, error) {
 
 // startAsInteractiveUser creates the process suspended under the shell's token.
 func startAsInteractiveUser(exePath, cmdline string) (*processHandles, error) {
+	return startAsInteractiveUserWithEnv(exePath, cmdline, nil)
+}
+
+func startAsInteractiveUserWithEnv(exePath, cmdline string, overrides map[string]string) (*processHandles, error) {
 	token, err := interactiveUserToken()
 	if err != nil {
 		return nil, err
@@ -117,10 +125,19 @@ func startAsInteractiveUser(exePath, cmdline string) (*processHandles, error) {
 	// elevated process has a different PATH, TEMP and profile pointers, and an
 	// application launched with the wrong TEMP behaves in ways the user cannot
 	// explain.
-	var envBlock uintptr
-	if r, _, _ := procCreateEnvironmentBlock.Call(
-		uintptr(unsafe.Pointer(&envBlock)), uintptr(token), 0); r != 0 && envBlock != 0 {
-		defer procDestroyEnvironmentBlock.Call(envBlock)
+	var envPtr *uint16
+	if r, _, e := procCreateEnvironmentBlock.Call(
+		uintptr(unsafe.Pointer(&envPtr)), uintptr(token), 0); r == 0 || envPtr == nil {
+		return nil, fmt.Errorf("无法创建普通用户环境: %v", e)
+	}
+	defer procDestroyEnvironmentBlock.Call(uintptr(unsafe.Pointer(envPtr)))
+	var customEnv []uint16
+	if len(overrides) != 0 {
+		customEnv, err = buildUserEnvironment(envPtr, overrides)
+		if err != nil {
+			return nil, err
+		}
+		envPtr = &customEnv[0]
 	}
 
 	appPtr, err := windows.UTF16PtrFromString(exePath)
@@ -147,16 +164,73 @@ func startAsInteractiveUser(exePath, cmdline string) (*processHandles, error) {
 		uintptr(unsafe.Pointer(appPtr)),
 		uintptr(unsafe.Pointer(cmdPtr)),
 		flags,
-		envBlock,
+		uintptr(unsafe.Pointer(envPtr)),
 		0, // current directory inherited from the user profile
 		uintptr(unsafe.Pointer(si)),
 		uintptr(unsafe.Pointer(pi)),
 	)
+	runtime.KeepAlive(customEnv)
 	if r == 0 {
 		return nil, fmt.Errorf("以普通用户身份启动失败: %v", e)
 	}
 
 	return &processHandles{process: pi.Process, thread: pi.Thread, pid: pi.ProcessId}, nil
+}
+
+// buildUserEnvironment copies the token's UTF-16 environment and replaces
+// names case-insensitively. It never mutates the user's system environment.
+func buildUserEnvironment(block *uint16, overrides map[string]string) ([]uint16, error) {
+	if block == nil {
+		return nil, errors.New("普通用户环境不可用")
+	}
+	values := map[string]string{}
+	for name, value := range overrides {
+		if name == "" || strings.ContainsAny(name, "=\x00") || strings.ContainsRune(value, 0) {
+			return nil, errors.New("环境变量无效")
+		}
+		values[strings.ToUpper(name)] = name + "=" + value
+	}
+	var entries []string
+	const maxUnits = 1 << 20
+	at := func(i int) uint16 { return *(*uint16)(unsafe.Add(unsafe.Pointer(block), uintptr(i)*2)) }
+	for start := 0; start < maxUnits; {
+		end := start
+		for end < maxUnits && at(end) != 0 {
+			end++
+		}
+		if end == maxUnits {
+			return nil, errors.New("普通用户环境过长")
+		}
+		if end == start {
+			break
+		}
+		units := make([]uint16, end-start)
+		for i := range units {
+			units[i] = at(start + i)
+		}
+		entry := string(utf16.Decode(units))
+		index := strings.IndexByte(entry, '=')
+		if index <= 0 {
+			entries = append(entries, entry)
+		} else if _, replace := values[strings.ToUpper(entry[:index])]; !replace {
+			entries = append(entries, entry)
+		}
+		start = end + 1
+	}
+	for _, entry := range values {
+		entries = append(entries, entry)
+	}
+	sort.Slice(entries, func(i, j int) bool { return strings.ToUpper(entries[i]) < strings.ToUpper(entries[j]) })
+	out := make([]uint16, 0)
+	for _, entry := range entries {
+		out = append(out, utf16.Encode([]rune(entry))...)
+		out = append(out, 0)
+	}
+	out = append(out, 0)
+	if len(out) == 1 {
+		out = append(out, 0)
+	}
+	return out, nil
 }
 
 // processHandles is the minimal handle set Start needs.

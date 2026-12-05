@@ -20,6 +20,15 @@ const (
 
 // AppConfig 是 ProcCage 的持久化配置
 type AppConfig struct {
+	// DedicatedNode is a local node name, not a copied credential. The actual
+	// outbound definition is loaded from the authorized source at startup.
+	DedicatedNode string `json:"dedicated_node,omitempty"`
+	// DedicatedInterface records the physical interface selected for the
+	// independent core; reachability must be verified again before use.
+	DedicatedInterface string `json:"dedicated_interface,omitempty"`
+	// DedicatedPort is the last verified listener port, retained for recovery
+	// even after the core stops. It contains no node credentials.
+	DedicatedPort int `json:"dedicated_port,omitempty"`
 	// ClashPort is the user's own mixed port. It is used only to report
 	// whether Clash itself is running; ProcCage never dials it as an upstream,
 	// because doing so would silently move managed traffic onto a channel where
@@ -47,11 +56,11 @@ type AppConfig struct {
 	// KillSwitch, BlockUDP and BlockIPv6 are always on. They are persisted so
 	// an old file that turned them off is rewritten on load, but no API can
 	// turn them off.
-	KillSwitch  bool   `json:"kill_switch"`
-	BlockUDP    bool   `json:"block_udp"`
-	BlockIPv6   bool   `json:"block_ipv6"`
-	SilentStart bool   `json:"silent_start"`
-	Apps        []App  `json:"apps"`
+	KillSwitch  bool  `json:"kill_switch"`
+	BlockUDP    bool  `json:"block_udp"`
+	BlockIPv6   bool  `json:"block_ipv6"`
+	SilentStart bool  `json:"silent_start"`
+	Apps        []App `json:"apps"`
 }
 
 // App 是一个被托管的应用

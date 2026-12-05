@@ -34,6 +34,9 @@ type LocalConfig struct {
 	// did not find one. Only then are Controller/Secret taken as authoritative
 	// instead of being treated as a hint read from the Verge config file.
 	Manual bool `yaml:"-"`
+	// SourceDir is the local Verge data directory. It is used for a read-only
+	// static-node fallback when a service-owned pipe cannot be verified.
+	SourceDir string `yaml:"-"`
 }
 
 // Resolve builds the controller config to use. In automatic mode it reads the
@@ -59,6 +62,7 @@ func Resolve(dir string, manual bool, addr, secret string) (LocalConfig, error) 
 	}
 	return LoadVergeConfig(dir)
 }
+
 type Node struct {
 	Name string `json:"name"`
 	Type string `json:"type"`
@@ -80,6 +84,7 @@ func LoadVergeConfig(dir string) (LocalConfig, error) {
 	if err = yaml.Unmarshal(data, &cfg); err != nil {
 		return LocalConfig{}, errors.New("无法解析 Clash Verge 运行配置")
 	}
+	cfg.SourceDir = dir
 	return cfg, nil
 }
 func localTCP(address string) (string, error) {
@@ -284,7 +289,7 @@ func (c *client) list() ([]Node, error) {
 // must not be offered as nodes because they may route directly or change later.
 func usable(typ string) bool {
 	switch strings.ToLower(typ) {
-	case "socks5", "http", "https", "shadowsocks", "shadowsocksr", "vmess", "vless", "trojan", "hysteria", "hysteria2", "tuic", "wireguard", "anytls", "ssh", "snell", "mieru":
+	case "socks5", "http", "https", "ss", "ssr", "shadowsocks", "shadowsocksr", "vmess", "vless", "trojan", "hysteria", "hysteria2", "tuic", "wireguard", "anytls", "ssh", "snell", "mieru":
 		return true
 	default:
 		return false
@@ -324,6 +329,13 @@ func ListNodes(cfg LocalConfig) ([]Node, error) {
 	if cfg.Controller != "" {
 		if c, err := tcpClient(cfg.Controller, cfg.Secret); err == nil {
 			if nodes, err := c.list(); err == nil {
+				return nodes, nil
+			}
+		}
+	}
+	if !cfg.Manual && cfg.SourceDir != "" {
+		if data, err := os.ReadFile(filepath.Join(cfg.SourceDir, "clash-verge.yaml")); err == nil {
+			if nodes, err := StaticNodes(data); err == nil && len(nodes) > 0 {
 				return nodes, nil
 			}
 		}
