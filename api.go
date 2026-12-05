@@ -157,7 +157,14 @@ func (a *App) ScanPreview(exePath string, scanDir bool) []string {
 func (a *App) DiscoveredApps() []AppView {
 	var out []AppView
 	for _, app := range discoveryRunning() {
-		out = append(out, AppView{Name: app.Name, ExePath: app.ExePath, Enabled: true})
+		out = append(out, AppView{
+			Name:    app.Name,
+			ExePath: app.ExePath,
+			Enabled: true,
+			// The add page shows the real icon so a discovered row is
+			// recognisable at a glance, the same way the managed list does.
+			Icon: a.iconForPath(app.ExePath),
+		})
 	}
 	return out
 }
@@ -404,7 +411,9 @@ func (a *App) ApplyNode() (ViewState, error) {
 		a.mu.Lock()
 		a.state.NodeError = err.Error()
 		a.mu.Unlock()
-		a.resumeRelay()
+		// Reconcile instead of resuming outright: if a conflict is in force the
+		// channel must stay paused, and only reconcile knows that.
+		a.reconcile()
 		return a.GetState(), err
 	}
 	// 2. Switch inside the dedicated group only.
@@ -412,7 +421,7 @@ func (a *App) ApplyNode() (ViewState, error) {
 		a.mu.Lock()
 		a.state.NodeError = err.Error()
 		a.mu.Unlock()
-		a.resumeRelay()
+		a.reconcile()
 		return a.GetState(), err
 	}
 
@@ -431,15 +440,19 @@ func (a *App) ApplyNode() (ViewState, error) {
 		a.mu.Lock()
 		a.state.NodeError = "切换后无法确认节点已生效，保持阻断"
 		a.mu.Unlock()
-		a.refresh()
+		// Deliberately no resume here: an unconfirmed switch keeps the channel
+		// paused, and reconcile reports it as blocking rather than as healthy.
+		a.reconcile()
 		return a.GetState(), fmt.Errorf("切换后无法确认节点已生效")
 	}
 
-	// 4. Resume and take a fresh sample for the new exit.
+	// 4. Resume and take a fresh sample for the new exit. reconcile is used
+	// because refresh is guarded against running during a switch, and this is
+	// the switch itself finishing.
 	a.resumeRelay()
 	a.verifySeq.Add(1)
 	a.updateEgressInfo()
-	a.refresh()
+	a.reconcile()
 	return a.GetState(), nil
 }
 
@@ -622,11 +635,41 @@ func scheduledTaskExists(name string) bool {
 
 // Quit shuts ProcCage down without destroying protection it cannot vouch for.
 //
-// The critical rule: if a managed application is still running, its guard rules
-// are NOT deleted. Removing them would silently turn a blocked application into
-// one with unrestricted network access, which is worse than leaving a rule
-// behind. The user is told to close the app first.
-func (a *App) Quit() {
+// If a managed application is still hosted, this refuses and returns an error
+// instead of quitting: the user needs to see the warning and decide, and a
+// message written immediately before runtime.Quit would never be read. The
+// guard rules are left in place, because deleting them would turn a blocked
+// application into one with unrestricted network access.
+//
+// ForceQuit is the explicit override. It still keeps the rules whenever a
+// managed process is alive.
+func (a *App) Quit() error {
+	a.mu.Lock()
+	hosted := make([]string, 0, len(a.managed))
+	for name := range a.managed {
+		hosted = append(hosted, name)
+	}
+	a.mu.Unlock()
+
+	if len(hosted) > 0 {
+		// Refuse, keep everything as it is, and let the UI ask for confirmation.
+		return fmt.Errorf("仍有受管应用在运行（%s）。请先保存工作并正常关闭它们，再退出。防火墙规则已保留。",
+			strings.Join(hosted, "、"))
+	}
+	a.shutdown(false)
+	return nil
+}
+
+// ForceQuit is the confirmed path: the user has been told about the hosted
+// applications and chose to exit anyway. Guard rules are still preserved when a
+// managed process could not be closed, because removing them would unblock it.
+func (a *App) ForceQuit() {
+	a.shutdown(true)
+}
+
+// shutdown performs the exit. keepRules is forced on whenever a managed process
+// may still be alive, regardless of what the caller asked for.
+func (a *App) shutdown(force bool) {
 	if !a.closing.CompareAndSwap(false, true) {
 		return
 	}
@@ -641,20 +684,18 @@ func (a *App) Quit() {
 		_ = a.relay.Stop()
 		a.relay = nil
 	}
-	if !managed {
-		// Only when nothing is hosted is it safe to remove the guard rules: no
-		// process is relying on them to stay blocked.
+	// Removing the rules is only safe when nothing is hosted: no process is
+	// relying on them to stay blocked.
+	if !managed && !force {
 		_ = a.firewall.RemoveAll()
-	} else {
-		a.setError("仍有受管应用在运行，已保留防火墙规则。请正常关闭该应用后再退出。")
 	}
 	a.applyMu.Unlock()
 
 	a.mu.Lock()
 	for name, proc := range a.managed {
-		// A graceful close is attempted; force-killing the user's editor is not
-		// acceptable, so a process that does not exit is simply left running
-		// (and blocked).
+		// A graceful close is attempted. Force-killing the user's editor is not
+		// acceptable, so a process that does not exit is left running - and
+		// blocked, because its rules were kept.
 		_ = winexec.Command("taskkill.exe", "/PID", fmt.Sprint(proc.PID())).Run()
 		delete(a.managed, name)
 	}
@@ -663,7 +704,12 @@ func (a *App) Quit() {
 	if a.tray != nil {
 		a.tray.Stop()
 	}
-	runtime.Quit(a.ctx)
+	// A nil context means the Wails runtime was never initialised (headless test,
+	// or startup failed earlier). Everything above has already been torn down, so
+	// there is nothing left for runtime.Quit to do.
+	if a.ctx != nil {
+		runtime.Quit(a.ctx)
+	}
 }
 
 // ConfigPath 返回配置文件路径
@@ -677,4 +723,17 @@ func discoveryRunning() []config.App { return discovery.Running() }
 // execStartExplorer opens a folder in Explorer.
 func execStartExplorer(dir string) error {
 	return exec.Command("explorer.exe", dir).Start()
+}
+
+// requestQuitFromTray routes the tray's exit through the guarded quit. When the
+// quit is refused the window is brought forward carrying the reason, because a
+// tray click that silently does nothing looks like a broken menu.
+func (a *App) requestQuitFromTray() {
+	if err := a.Quit(); err != nil {
+		a.setError(err.Error())
+		a.showWindow()
+		if a.ctx != nil {
+			runtime.EventsEmit(a.ctx, "navigate", "main")
+		}
+	}
 }

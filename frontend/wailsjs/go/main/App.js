@@ -18,12 +18,20 @@ export function CleanResiduals() {
   return window['go']['main']['App']['CleanResiduals']();
 }
 
+export function ClearError() {
+  return window['go']['main']['App']['ClearError']();
+}
+
 export function ConfigPath() {
   return window['go']['main']['App']['ConfigPath']();
 }
 
 export function DiscoveredApps() {
   return window['go']['main']['App']['DiscoveredApps']();
+}
+
+export function ForceQuit() {
+  return window['go']['main']['App']['ForceQuit']();
 }
 
 export function GetNodeGroup() {

@@ -60,7 +60,12 @@ func TestGuardTextIsAccurate(t *testing.T) {
 	}{
 		{"active", channel.GuardActive, "", "专用通道正常", true, true, "专用通道正常"},
 		{"conflict", channel.GuardBlocking, "TUN 模式已开启", "专用通道正常", true, true, "环境冲突 · 已阻断"},
-		{"clash down", channel.GuardBlocking, "", "Clash 未运行", false, true, "代理离线 · 已阻断"},
+		// Contract change: the headline is now the first entry of the ordered
+		// issue list rather than a fixed phrase. "Clash 未运行" is the issue's own
+		// title, so the headline and the detail line describe the same condition.
+		// The old "代理离线" wording described the symptom, not the cause, and
+		// could disagree with the body text underneath it.
+		{"clash down", channel.GuardBlocking, "", "Clash 未运行", false, true, "Clash 未运行 · 已阻断"},
 		{"relay down", channel.GuardBlocking, "", "专用通道正常", true, false, "中继未就绪 · 已阻断"},
 		{"error", channel.GuardError, "", "", true, true, "保护状态异常"},
 	}

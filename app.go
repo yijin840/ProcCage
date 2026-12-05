@@ -94,6 +94,20 @@ type ViewState struct {
 	ChannelTitle  string             `json:"channelTitle"`
 	ChannelDetail string             `json:"channelDetail"`
 	NeedsScript   bool               `json:"needsScript"`
+	// Issues is the ordered problem list. The first entry is the headline and
+	// the rest are named beneath it, so a conflict and a missing entry appearing
+	// together cannot produce a title that contradicts the body.
+	Issues []channel.Issue `json:"issues"`
+	// ChannelReady is true only when a launch could actually succeed. The UI
+	// disables the start button from this, and LaunchApp re-checks the same
+	// facts on the backend, so a stale click cannot bypass the gate.
+	ChannelReady bool `json:"channelReady"`
+	// LaunchBlockReason is the short reason shown on a disabled start button.
+	LaunchBlockReason string `json:"launchBlockReason"`
+	// GuardErrorText is a protection-layer failure (firewall rules not in
+	// force). It belongs on the home status area with the other standing
+	// conditions, not in the transient global error bar.
+	GuardErrorText string `json:"guardErrorText"`
 
 	NodeSelected string   `json:"nodeSelected"`
 	NodePending  string   `json:"nodePending"`
@@ -116,6 +130,8 @@ type ViewState struct {
 	LastError   string     `json:"lastError"`
 	SilentStart bool       `json:"silentStart"`
 	Version     string     `json:"version"`
+	// MigrationNote reports a one-time configuration consolidation.
+	MigrationNote string `json:"migrationNote"`
 }
 
 // App 是绑定到前端的后端对象
@@ -154,6 +170,9 @@ type App struct {
 	switching atomic.Bool
 	// pendingNode is the node highlighted in the picker but not yet applied.
 	pendingNode string
+	// migrationNote records a completed configuration migration, shown once. It
+	// is not an error and must not be rendered in the error bar.
+	migrationNote string
 	// icons extracts real executable icons for the app list, with its own cache.
 	icons *icons.Library
 }
@@ -217,6 +236,20 @@ func (a *App) startup(ctx context.Context) {
 			a.state.LastError = "保存初始配置失败: " + saveErr.Error()
 		}
 	}
+	// Consolidate the retired two-row Codex preset. The migration only matches
+	// that preset's exact signature and reports what it did, so a user-added
+	// application is never renamed, reordered or removed. The note is kept in its
+	// own field: it is information about a completed change, not an error.
+	migrationNotes := config.MigrateLegacyCodex(cfg, func(p string) bool {
+		st, statErr := os.Stat(p)
+		return statErr == nil && !st.IsDir()
+	})
+	if len(migrationNotes) > 0 {
+		a.migrationNote = strings.Join(migrationNotes, " ")
+		if saveErr := a.store.Save(cfg); saveErr != nil {
+			a.setError("保存迁移后的配置失败: " + saveErr.Error())
+		}
+	}
 	a.cfg = cfg
 	a.mu.Unlock()
 
@@ -226,18 +259,20 @@ func (a *App) startup(ctx context.Context) {
 		}
 	}
 	a.winVisible.Store(true)
-	a.tray = tray.New(a.showWindow, a.showWindow, a.openSettings, a.Quit)
+	// The tray's 退出 goes through the same guarded path as the button. A refused
+	// quit brings the window forward and reports why, instead of appearing to do
+	// nothing.
+	a.tray = tray.New(a.showWindow, a.showWindow, a.openSettings, a.requestQuitFromTray)
 	go func() { _ = a.tray.Run() }()
 
 	go a.pollLoop()
 	go a.egressInfoLoop()
 
-	go func() {
-		if err := a.startRelay(); err != nil {
-			a.setError(err.Error())
-		}
-		a.refresh()
-	}()
+	// The relay is started by refresh() once a dedicated channel exists. Starting
+	// it eagerly here produced a standing "专用入口未建立，拒绝启动中继" error on
+	// every launch without the extension script, which then followed the user
+	// into the settings page as if it were a fresh failure.
+	go a.refresh()
 }
 
 // ---- channel ----
@@ -388,7 +423,13 @@ func (a *App) ensureGuard() error {
 	return a.firewall.VerifyBlocked(paths)
 }
 
+// showWindow brings the window forward. It is a no-op before the Wails context
+// exists, which happens if the tray fires during startup: calling a runtime
+// method with an unset context logs a warning and does nothing useful anyway.
 func (a *App) showWindow() {
+	if a.ctx == nil {
+		return
+	}
 	runtime.WindowShow(a.ctx)
 	a.winVisible.Store(true)
 }
@@ -400,10 +441,27 @@ func (a *App) openSettings() {
 	}
 }
 
+// setError records a one-off operation failure.
+//
+// LastError is deliberately transient: it describes what the user just tried,
+// and the frontend clears it on navigation so it cannot follow them into an
+// unrelated page. Standing conditions (channel missing, conflict, firewall not
+// in force) are reported through Issues and GuardErrorText instead, because a
+// persistent state shown as an error bar reads like a new failure every time the
+// user looks at it.
 func (a *App) setError(msg string) {
 	a.mu.Lock()
 	a.state.LastError = msg
 	a.mu.Unlock()
+}
+
+// ClearError drops the transient error. The frontend calls this when leaving the
+// page the error belongs to.
+func (a *App) ClearError() ViewState {
+	a.mu.Lock()
+	a.state.LastError = ""
+	a.mu.Unlock()
+	return a.GetState()
 }
 
 func (a *App) pollLoop() {
@@ -489,13 +547,24 @@ func (a *App) updateEgressInfo() {
 // RefreshEgress requests a fresh proxy-only metadata sample.
 func (a *App) RefreshEgress() ViewState { a.updateEgressInfo(); return a.GetState() }
 
-// refresh reconciles every real observation into one consistent state.
+// refresh is the poll entry point. It skips while a node switch is applying, so
+// the periodic poll cannot publish a half-applied transition.
+//
+// reconcile is the same work without that guard. ApplyNode calls it directly:
+// the guard exists to keep the *poll* out of a transition, and using it to block
+// the switch's own final reconcile meant the state was never updated after a
+// node change at all.
 func (a *App) refresh() {
-	a.refreshMu.Lock()
-	defer a.refreshMu.Unlock()
 	if a.switching.Load() {
 		return
 	}
+	a.reconcile()
+}
+
+// reconcile derives the whole view state from live observations.
+func (a *App) reconcile() {
+	a.refreshMu.Lock()
+	defer a.refreshMu.Unlock()
 
 	a.mu.Lock()
 	cfgCopy := *a.cfg
@@ -513,6 +582,18 @@ func (a *App) refresh() {
 
 	facts := channel.Facts{ClashRunning: clashRunning, EntryAlive: entryAlive}
 	if entryAlive {
+		// The relay is brought up only now, once a dedicated listener is
+		// confirmed to exist. Starting it earlier would fail on every launch
+		// without the extension script and turn a standing condition into a
+		// stream of errors.
+		if a.relay == nil {
+			if err := a.startRelay(); err != nil {
+				// Recorded as a protection condition, not a transient error.
+				a.mu.Lock()
+				a.state.GuardErrorText = err.Error()
+				a.mu.Unlock()
+			}
+		}
 		if group, err := a.readManagedGroup(); err != nil {
 			facts.GroupFound = false
 		} else {
@@ -538,17 +619,23 @@ func (a *App) refresh() {
 	}
 
 	guardRules := 0
+	// guardErr is a protection-layer failure, which belongs in the home status
+	// area with the other persistent conditions. It is deliberately NOT written
+	// to LastError: the global error bar is transient and would carry a standing
+	// condition into the settings page, where it is neither actionable nor
+	// related to anything the user just did.
+	guardErr := ""
 	if a.relay != nil && dec.Ready && !conflict.Any() {
 		if err := a.ensureGuard(); err != nil {
 			guardState = channel.GuardError
 			verifyErr = err.Error()
-			a.setError(err.Error())
+			guardErr = err.Error()
 		}
 	} else {
 		// Fail closed: without a verified channel the guard rules must still be
 		// in force so nothing escapes unproxied.
 		if err := a.firewall.EnsureBlocked(a.guardPaths()); err != nil {
-			a.setError(err.Error())
+			guardErr = err.Error()
 		}
 		if conflict.Any() || !dec.Ready || a.relay == nil {
 			guardState = channel.GuardBlocking
@@ -577,6 +664,7 @@ func (a *App) refresh() {
 	st.ChannelTitle = dec.Title
 	st.ChannelDetail = dec.Detail
 	st.NeedsScript = dec.NeedsScript
+	st.Issues = channel.Issues(conflict, dec)
 	st.NodeSelected = facts.GroupCurrent
 	st.NodePort = target
 	st.ClashConnected = clashRunning
@@ -589,32 +677,57 @@ func (a *App) refresh() {
 	st.EngineAlive = anatomyAlive(a.relay)
 	st.SilentStart = cfg.SilentStart
 	st.Version = version
+	st.MigrationNote = a.migrationNote
 	st.Guard = guardState
 	st.GuardRules = guardRules
 	st.Egress.VerifyError = verifyErr
-	st.GuardText = guardText(guardState, st.Conflict, dec.Title, clashRunning, st.EngineAlive)
+	st.GuardErrorText = guardErr
+	// A launch is only possible when the channel verified and nothing conflicts.
+	// This is the same predicate LaunchApp re-checks, so the disabled button and
+	// the backend refusal always agree.
+	st.ChannelReady = dec.Ready && !conflict.Any() && a.relay != nil
+	st.LaunchBlockReason = launchBlockReason(st.Issues, st.ChannelReady)
+	// The headline comes from the same ordered list the detail lines use, which
+	// is what keeps the two in agreement.
+	st.GuardText = guardTextFrom(guardState, st.Issues, st.Conflict, clashRunning, st.EngineAlive)
 	st.Apps = a.appViewsLocked(cfg)
 	a.mu.Unlock()
 
 	a.notifyFrontend()
 }
 
-// anatomyAlive reports whether the relay object exists. It is a small helper so
-// the relay pointer is read under the state lock rather than bare.
-func anatomyAlive(r *relay.Relay) bool { return r != nil }
+// launchBlockReason turns the issue list into the one line a disabled button
+// shows. It is empty when a launch is allowed.
+func launchBlockReason(issues []channel.Issue, ready bool) string {
+	if ready {
+		return ""
+	}
+	if len(issues) > 0 {
+		return issues[0].Title
+	}
+	return "通道未就绪"
+}
 
-// guardText produces the accurate top-bar sentence. Each distinct cause gets
-// its own sentence; a single "隔离环境正常" label hid the case where an
-// application was running unmanaged, which is the opposite of protected.
-func guardText(g channel.GuardState, conflict, channelTitle string, clashConnected, engineAlive bool) string {
+// guardTextFrom builds the headline from the ordered issue list.
+//
+// Reading the same list the detail lines read is the structural fix for the
+// case where the title said "环境冲突" while the body said "没有专用入口": with
+// one source, the headline is always Issues[0] and cannot describe a different
+// condition than the body underneath it.
+func guardTextFrom(g channel.GuardState, issues []channel.Issue, conflict string, clashConnected, engineAlive bool) string {
 	switch g {
 	case channel.GuardActive:
 		return "专用通道正常"
 	case channel.GuardError:
 		return "保护状态异常"
 	case channel.GuardBlocking:
-		if conflict != "" {
-			return "环境冲突 · 已阻断"
+		if len(issues) > 0 {
+			// Conflict reads as an environment problem rather than a channel
+			// problem, so it keeps its own wording.
+			if issues[0].Kind == channel.IssueConflict {
+				return "环境冲突 · 已阻断"
+			}
+			return issues[0].Title + " · 已阻断"
 		}
 		if !clashConnected {
 			return "代理离线 · 已阻断"
@@ -622,12 +735,27 @@ func guardText(g channel.GuardState, conflict, channelTitle string, clashConnect
 		if !engineAlive {
 			return "中继未就绪 · 已阻断"
 		}
-		if channelTitle != "" && channelTitle != "专用通道正常" {
-			return channelTitle + " · 已阻断"
-		}
 		return "受管网络已暂停 · 已阻断"
 	}
 	return "保护状态异常"
+}
+
+// anatomyAlive reports whether the relay object exists. It is a small helper so
+// the relay pointer is read under the state lock rather than bare.
+func anatomyAlive(r *relay.Relay) bool { return r != nil }
+
+// guardText is the legacy signature kept for the older assertions. It now
+// delegates to the ordered issue list so there is one source of wording: a
+// headline built here and a detail built elsewhere could previously disagree.
+func guardText(g channel.GuardState, conflict, channelTitle string, clashConnected, engineAlive bool) string {
+	var issues []channel.Issue
+	if conflict != "" {
+		issues = append(issues, channel.Issue{Kind: channel.IssueConflict, Title: "环境冲突"})
+	}
+	if channelTitle != "" && channelTitle != "专用通道正常" {
+		issues = append(issues, channel.Issue{Title: channelTitle})
+	}
+	return guardTextFrom(g, issues, conflict, clashConnected, engineAlive)
 }
 
 // appViewsLocked builds the list rows. Caller holds a.mu.
@@ -639,9 +767,7 @@ func (a *App) appViewsLocked(cfg *config.AppConfig) []AppView {
 		// A zero App (as constructed by tests, or if NewApp failed partway) must
 		// still render rows; an icon is decoration, so its absence degrades to
 		// the drawn default instead of panicking.
-		if a.icons != nil {
-			view.Icon = a.icons.DataURI(app.ExePath)
-		}
+		view.Icon = a.iconForPath(app.ExePath)
 		running := anyProcessRunning(app)
 		hosted := a.managed[app.Name] != nil
 		switch {
@@ -744,6 +870,15 @@ func (a *App) Refresh() ViewState {
 	a.refresh()
 	return a.GetState()
 }
+// iconForPath returns the cached icon data URI, tolerating an uninitialised
+// library so a zero App still renders rows.
+func (a *App) iconForPath(exePath string) string {
+	if a.icons == nil {
+		return ""
+	}
+	return a.icons.DataURI(exePath)
+}
+
 // appViewsForTest exposes the row builder to tests without a live system.
 func (a *App) appViewsForTest(apps []config.App) []AppView {
 	a.mu.Lock()
