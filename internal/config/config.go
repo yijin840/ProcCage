@@ -7,29 +7,63 @@ import (
 	"sync"
 )
 
+// ConnectMode selects how ProcCage finds its Clash channel.
+const (
+	// ModeAuto discovers the local Clash controller and the dedicated
+	// listener automatically. It is the default and exposes no extra fields.
+	ModeAuto = "auto"
+	// ModeManual is for the two cases auto cannot cover: a dedicated port that
+	// differs from the well-known one, and a controller that cannot be
+	// discovered automatically.
+	ModeManual = "manual"
+)
+
 // AppConfig 是 ProcCage 的持久化配置
 type AppConfig struct {
+	// ClashPort is the user's own mixed port. It is used only to report
+	// whether Clash itself is running; ProcCage never dials it as an upstream,
+	// because doing so would silently move managed traffic onto a channel where
+	// the dedicated node selection has no effect.
 	ClashPort int `json:"clash_port"`
+
+	// ConnectMode is "auto" or "manual". An empty value is treated as auto so
+	// an existing config file keeps working.
+	ConnectMode string `json:"connect_mode"`
+
 	// NodePort is the dedicated listener opened by the Clash Verge extension
-	// script. 0 means "auto": try the well-known dedicated port, else fall back
-	// to ClashPort. A dedicated port is what lets ProcCage switch nodes without
-	// touching the group the user's other applications use.
-	NodePort     int    `json:"node_port"`
+	// script. 0 means the well-known dedicated port. A dedicated port is what
+	// lets ProcCage switch nodes without touching the group the user's other
+	// applications use.
+	NodePort int `json:"node_port"`
+
+	// ControllerAddr and ControllerSecret are only consulted in manual mode,
+	// for a controller that automatic discovery cannot reach. The secret is
+	// never returned to the frontend.
+	ControllerAddr   string `json:"controller_addr"`
+	ControllerSecret string `json:"controller_secret"`
+
 	LockedIP     string `json:"locked_ip"`
 	LockedRegion string `json:"locked_region"`
-	KillSwitch   bool   `json:"kill_switch"`
-	BlockUDP     bool   `json:"block_udp"`
-	BlockIPv6    bool   `json:"block_ipv6"`
-	SilentStart  bool   `json:"silent_start"`
-	Apps         []App  `json:"apps"`
+	// KillSwitch, BlockUDP and BlockIPv6 are always on. They are persisted so
+	// an old file that turned them off is rewritten on load, but no API can
+	// turn them off.
+	KillSwitch  bool   `json:"kill_switch"`
+	BlockUDP    bool   `json:"block_udp"`
+	BlockIPv6   bool   `json:"block_ipv6"`
+	SilentStart bool   `json:"silent_start"`
+	Apps        []App  `json:"apps"`
 }
 
 // App 是一个被托管的应用
 type App struct {
-	Name      string   `json:"name"`
-	ExePath   string   `json:"exe_path"`
-	Enabled   bool     `json:"enabled"`
-	ScanDir   bool     `json:"scan_dir"`
+	Name    string `json:"name"`
+	ExePath string `json:"exe_path"`
+	Enabled bool   `json:"enabled"`
+	// ScanDir enables the directory scan that finds sibling executables.
+	ScanDir bool `json:"scan_dir"`
+	// Processes holds process names discovered for this app. Only paths inside
+	// the application's own install directory are ever turned into firewall
+	// rules; shared interpreters are excluded by name.
 	Processes []string `json:"processes"`
 }
 
@@ -60,13 +94,26 @@ func (s *Store) Load() (*AppConfig, error) {
 	if err := json.Unmarshal(b, cfg); err != nil {
 		return nil, err
 	}
+	Normalize(cfg)
+	return cfg, nil
+}
+
+// Normalize repairs values that must never be absent or disabled. It is the
+// single place that enforces the forced protection switches, so a hand-edited
+// or downgraded config file cannot quietly turn them back off.
+func Normalize(cfg *AppConfig) {
 	if cfg.ClashPort == 0 {
-		cfg.ClashPort = 7890
+		cfg.ClashPort = 7897
+	}
+	if cfg.ConnectMode != ModeManual {
+		cfg.ConnectMode = ModeAuto
 	}
 	if cfg.Apps == nil {
 		cfg.Apps = []App{}
 	}
-	return cfg, nil
+	cfg.KillSwitch = true
+	cfg.BlockUDP = true
+	cfg.BlockIPv6 = true
 }
 
 func (s *Store) Save(cfg *AppConfig) error {
@@ -85,14 +132,11 @@ func (s *Store) Save(cfg *AppConfig) error {
 }
 
 func defaultConfig() *AppConfig {
-	return &AppConfig{
-		ClashPort:    7890,
-		LockedIP:     "",
-		LockedRegion: "",
-		KillSwitch:   true,
-		BlockUDP:     true,
-		BlockIPv6:    true,
-		SilentStart:  false,
-		Apps:         []App{},
+	cfg := &AppConfig{
+		ClashPort:   7897,
+		ConnectMode: ModeAuto,
+		Apps:        []App{},
 	}
+	Normalize(cfg)
+	return cfg
 }

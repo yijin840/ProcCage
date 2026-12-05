@@ -145,3 +145,49 @@ func (f *Firewall) ProbeLoopback(addr string) error {
 	}
 	return nil
 }
+
+// VerifyBlocked confirms that a rule for the given path really exists and is
+// enabled. This is the check the launch gate needs: EnsureBlocked returning
+// without error only means the command was accepted, while a rule can still be
+// disabled by group policy or removed by a cleanup tool between calls.
+//
+// It deliberately queries the effective rule rather than trusting the earlier
+// add: "we asked for a block" and "a block is in force" are different claims,
+// and only the second one may be reported to the user.
+func (f *Firewall) VerifyBlocked(paths []string) error {
+	if len(paths) == 0 {
+		// Nothing managed means nothing to block, which is consistent rather
+		// than a failure.
+		return nil
+	}
+	for _, path := range paths {
+		if path == "" {
+			continue
+		}
+		name := guardName(path)
+		out, err := f.exec("powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+			"$r=Get-NetFirewallRule -DisplayName '"+name+"' -ErrorAction SilentlyContinue;"+
+				"if($r -and $r.Enabled -eq 'True' -and $r.Action -eq 'Block' -and $r.Direction -eq 'Outbound'){exit 0}else{exit 1}")
+		if err != nil {
+			return fmt.Errorf("防火墙规则未生效: %s: %s", path, strings.TrimSpace(string(out)))
+		}
+	}
+	return nil
+}
+
+// CountRules returns how many ProcCage-owned rules exist. Used by the residual
+// cleanup check so it can report what it would remove before doing it.
+func (f *Firewall) CountRules() (int, error) {
+	out, err := f.exec("powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+		"@(Get-NetFirewallRule -DisplayName '"+guardPrefix+"*' -ErrorAction SilentlyContinue).Count")
+	if err != nil {
+		return 0, fmt.Errorf("统计防火墙规则失败: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	n := 0
+	for _, c := range strings.TrimSpace(string(out)) {
+		if c >= '0' && c <= '9' {
+			n = n*10 + int(c-'0')
+		}
+	}
+	return n, nil
+}

@@ -57,6 +57,17 @@ type Relay struct {
 	upstreamFail atomic.Int64
 	noMapping    atomic.Int64
 
+	// conns tracks live proxied connections so a node switch can drop them.
+	// Old connections are bound to the previous upstream: keeping them open
+	// would let traffic keep leaving through the node the user just replaced,
+	// which contradicts the node shown in the UI.
+	connMu sync.Mutex
+	conns  map[net.Conn]struct{}
+	// paused stops accepting new work. The hook keeps redirecting (so nothing
+	// leaks), and every incoming connection is closed immediately, which is the
+	// blocking state a switch or a conflict is reported as.
+	paused atomic.Bool
+
 	closeOnce sync.Once
 	done      chan struct{}
 }
@@ -85,6 +96,7 @@ func Start(opts Options) (*Relay, error) {
 		listener: ln,
 		port:     ln.Addr().(*net.TCPAddr).Port,
 		done:     make(chan struct{}),
+		conns:    map[net.Conn]struct{}{},
 	}
 
 	if opts.FakeDNS {
@@ -149,13 +161,73 @@ func (r *Relay) acceptLoop() {
 			}
 			continue
 		}
+		// A paused relay still accepts the connection: the hook has already
+		// rewritten the destination, so refusing at the listener would leave the
+		// client waiting. Closing it at once shows the client a dead connection
+		// instead of a leak.
 		r.accepted.Add(1)
+		if r.paused.Load() {
+			_ = c.Close()
+			continue
+		}
 		go r.handle(c)
 	}
 }
 
+// Pause stops forwarding and drops every live proxied connection.
+//
+// Both halves are needed. Closing the listener would make the hook's redirects
+// fail at connect time, but connections already established would keep carrying
+// bytes through the old upstream, and those are exactly the ones that must not
+// survive a node change. It is used before a node switch and while a TUN or
+// system-proxy conflict is in force.
+func (r *Relay) Pause() {
+	r.paused.Store(true)
+	r.closeConns()
+}
+
+// Resume clears the paused flag so new connections are forwarded again. It does
+// not touch existing connections, because there are none left: Pause dropped
+// them and the closed gate rejected everything since.
+func (r *Relay) Resume() { r.paused.Store(false) }
+
+// Paused reports the current gate position.
+func (r *Relay) Paused() bool { return r.paused.Load() }
+
+// closeConns closes every tracked connection and clears the set.
+func (r *Relay) closeConns() {
+	r.connMu.Lock()
+	live := make([]net.Conn, 0, len(r.conns))
+	for c := range r.conns {
+		live = append(live, c)
+	}
+	r.conns = map[net.Conn]struct{}{}
+	r.connMu.Unlock()
+
+	for _, c := range live {
+		_ = c.Close()
+	}
+}
+
+// track registers a connection pair for later teardown. The key is the client
+// side; the upstream side is closed by the handler's own defer when the client
+// goes away, so only one entry per connection is needed.
+func (r *Relay) track(c net.Conn) {
+	r.connMu.Lock()
+	r.conns[c] = struct{}{}
+	r.connMu.Unlock()
+}
+
+func (r *Relay) untrack(c net.Conn) {
+	r.connMu.Lock()
+	delete(r.conns, c)
+	r.connMu.Unlock()
+}
+
 func (r *Relay) handle(client net.Conn) {
 	defer client.Close()
+	r.track(client)
+	defer r.untrack(client)
 
 	// The hook rewrote the destination but kept the client socket's own source
 	// port, which is how the original destination is recovered.

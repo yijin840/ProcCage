@@ -7,22 +7,34 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// Tray 纯 Go Win32 托盘图标（不依赖 cgo / systray）
+// Tray is a Win32 notification-area icon with a native right-click menu.
+//
+// The menu has exactly three entries by design: open, settings, quit. Adding
+// per-application actions here would duplicate the main window while being
+// harder to review, so the tray stays a launcher, not a control surface.
 type Tray struct {
-	hwnd     windows.Handle
-	icon     windows.Handle
-	onClick  func()
-	onDouble func()
-	running  bool
+	hwnd    windows.Handle
+	icon    windows.Handle
+	onClick func()
+	onOpen  func()
+	onPrefs func()
+	onQuit  func()
+	running bool
 }
 
 const (
 	wmAppTray       = 0x8000
+	wmCommand       = 0x0111
 	wmLButtonUp     = 0x0202
 	wmLButtonDblClk = 0x0203
 	wmRButtonUp     = 0x0205
 	wmDestroy       = 0x0002
 	idiApplication  = 32512
+
+	// Command ids for the three menu entries.
+	cmdOpen  = 1001
+	cmdPrefs = 1002
+	cmdQuit  = 1003
 )
 
 var (
@@ -39,14 +51,21 @@ var (
 	procDispatchMsg   = user32DLL.NewProc("DispatchMessageW")
 	procDestroyWin    = user32DLL.NewProc("DestroyWindow")
 	procGetModule     = kernel32.NewProc("GetModuleHandleW")
+	procCreatePopup   = user32DLL.NewProc("CreatePopupMenu")
+	procAppendMenu    = user32DLL.NewProc("AppendMenuW")
+	procTrackPopup    = user32DLL.NewProc("TrackPopupMenu")
+	procDestroyMenu   = user32DLL.NewProc("DestroyMenu")
+	procSetForeground = user32DLL.NewProc("SetForegroundWindow")
+	procGetCursorPos  = user32DLL.NewProc("GetCursorPos")
 )
 
-// New 创建托盘，onClick 左键单击/右键，onDouble 双击
-func New(onClick, onDouble func()) *Tray {
-	return &Tray{onClick: onClick, onDouble: onDouble}
+// New creates a tray icon. onClick fires on left click (and double click),
+// onOpen/onPrefs/onQuit are the three menu entries.
+func New(onClick, onOpen, onPrefs, onQuit func()) *Tray {
+	return &Tray{onClick: onClick, onOpen: onOpen, onPrefs: onPrefs, onQuit: onQuit}
 }
 
-// Run 在 goroutine 调用；创建隐藏窗口接收托盘消息并跑消息循环
+// Run creates the hidden message window and pumps messages. Call in a goroutine.
 func (t *Tray) Run() error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -54,7 +73,6 @@ func (t *Tray) Run() error {
 	windowName, _ := windows.UTF16PtrFromString("ProcCageTray")
 
 	instance, _, _ := procGetModule.Call(0)
-	// Wails embeds the application icon with resource identifier 3.
 	hIcon, _, _ := procLoadIcon.Call(instance, 3)
 	if hIcon == 0 {
 		hIcon, _, _ = procLoadIcon.Call(0, idiApplication)
@@ -65,13 +83,27 @@ func (t *Tray) Run() error {
 		switch msg {
 		case wmAppTray:
 			switch lParam {
-			case wmLButtonUp, wmRButtonUp:
+			case wmLButtonUp, wmLButtonDblClk:
 				if t.onClick != nil {
 					t.onClick()
 				}
-			case wmLButtonDblClk:
-				if t.onDouble != nil {
-					t.onDouble()
+			case wmRButtonUp:
+				t.showMenu()
+			}
+			return 0
+		case wmCommand:
+			switch wParam & 0xFFFF {
+			case cmdOpen:
+				if t.onOpen != nil {
+					t.onOpen()
+				}
+			case cmdPrefs:
+				if t.onPrefs != nil {
+					t.onPrefs()
+				}
+			case cmdQuit:
+				if t.onQuit != nil {
+					t.onQuit()
 				}
 			}
 			return 0
@@ -83,9 +115,7 @@ func (t *Tray) Run() error {
 		return r
 	})
 
-	hInstanceR, _, _ := procGetModule.Call(0)
-	hInstance := windows.Handle(hInstanceR)
-	// WNDCLASSEXW 结构体
+	hInstance := windows.Handle(instance)
 	wc := struct {
 		CbSize        uint32
 		Style         uint32
@@ -100,16 +130,12 @@ func (t *Tray) Run() error {
 		LpszClassName *uint16
 		HIconSm       windows.Handle
 	}{
-		CbSize: uint32(unsafe.Sizeof(struct {
-			CbSize uint32
-		}{})), // 下面会用 unsafe.Sizeof(wc) 重算
 		Style:         0,
 		WndProc:       wndProc,
 		HInstance:     hInstance,
 		HIcon:         t.icon,
 		LpszClassName: className,
 	}
-	// 正确填写 CbSize（Go 结构体按字段对齐，这里大小即 WNDCLASSEXW）
 	*(*uint32)(unsafe.Pointer(&wc)) = uint32(unsafe.Sizeof(wc))
 
 	procRegisterClass.Call(uintptr(unsafe.Pointer(&wc)))
@@ -152,6 +178,63 @@ func (t *Tray) Run() error {
 	return nil
 }
 
+// showMenu builds and tracks the three-entry context menu.
+//
+// The menu is created per invocation and destroyed afterwards: sharing one menu
+// object across clicks is the usual source of stale check marks and of the menu
+// failing to appear after the window was hidden.
+func (t *Tray) showMenu() {
+	menu, _, _ := procCreatePopup.Call()
+	if menu == 0 {
+		return
+	}
+	defer procDestroyMenu.Call(menu)
+
+	add := func(flags uintptr, id uintptr, text string) {
+		p, _ := windows.UTF16PtrFromString(text)
+		procAppendMenu.Call(menu, flags, id, uintptr(unsafe.Pointer(p)))
+	}
+	const (
+		mfString = 0x0000
+		mfSep    = 0x0800
+	)
+	add(mfString, cmdOpen, "打开主界面")
+	add(mfString, cmdPrefs, "设置")
+	add(mfSep, 0, "")
+	add(mfString, cmdQuit, "退出 ProcCage")
+
+	type point struct{ X, Y int32 }
+	var pt point
+	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+
+	// SetForegroundWindow is required, not cosmetic: without it the menu does
+	// not dismiss when the user clicks elsewhere.
+	procSetForeground.Call(uintptr(t.hwnd))
+	const (
+		tpmLeftAlign = 0x0000
+		tpmRightBtn  = 0x0002
+		tpmReturnCmd = 0x0100
+	)
+	cmd, _, _ := procTrackPopup.Call(menu, tpmLeftAlign|tpmRightBtn|tpmReturnCmd,
+		uintptr(pt.X), uintptr(pt.Y), 0, uintptr(t.hwnd), 0)
+	if cmd != 0 {
+		switch cmd {
+		case cmdOpen:
+			if t.onOpen != nil {
+				t.onOpen()
+			}
+		case cmdPrefs:
+			if t.onPrefs != nil {
+				t.onPrefs()
+			}
+		case cmdQuit:
+			if t.onQuit != nil {
+				t.onQuit()
+			}
+		}
+	}
+}
+
 // NOTIFYICONDATAW
 type notifyIconData struct {
 	CbSize           uint32
@@ -188,11 +271,13 @@ func (t *Tray) notify(message uint32, tip string) error {
 	return nil
 }
 
-func (t *Tray) addIcon() error    { return t.notify(nimAdd, "ProcCage - click to open") }
+func (t *Tray) addIcon() error    { return t.notify(nimAdd, "ProcCage") }
 func (t *Tray) removeIcon() error { return t.notify(nimDelete, "") }
 
+// SetTip updates the tooltip.
 func (t *Tray) SetTip(text string) { _ = t.notify(nimModify, text) }
 
+// Stop removes the icon and destroys the hidden window.
 func (t *Tray) Stop() {
 	if t.running && t.hwnd != 0 {
 		procDestroyWin.Call(uintptr(t.hwnd))

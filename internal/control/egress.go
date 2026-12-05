@@ -7,23 +7,33 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"golang.org/x/net/proxy"
 )
 
-// EgressProbe 经 Clash SOCKS5 探测公网出口 IP 与地区。
-// 多个服务依次 fallback，避免单一服务挂掉导致误判漂移。
+// EgressInfo is the measured public exit. Every field is optional: providers
+// differ in what they return, and a missing field is reported as unknown rather
+// than guessed.
 type EgressInfo struct {
-	IP       string
-	Region   string
+	IP     string
+	Region string
+	// Country is the raw country code as returned. Region keeps the same value
+	// so existing callers are unaffected; Country exists to make the meaning
+	// explicit at the call site.
+	Country  string
 	City     string
 	Org      string
+	ASN      string
+	NetType  string
 	Timezone string
 	Source   string
 }
 
+// probeURLs are tried in order. More than one is needed because a single
+// provider being unreachable must not be reported as "no exit information".
 var probeURLs = []string{
 	"https://ipinfo.io/json",
 	"https://1.1.1.1/cdn-cgi/trace",
@@ -31,6 +41,7 @@ var probeURLs = []string{
 	"https://icanhazip.com/",
 }
 
+// ProbeEgress measures the exit through the SOCKS5 endpoint at port.
 func ProbeEgress(port int) (*EgressInfo, error) {
 	dialer, err := proxy.SOCKS5("tcp", fmt.Sprintf("127.0.0.1:%d", port), nil, proxy.Direct)
 	if err != nil {
@@ -81,6 +92,7 @@ func ProbeEgress(port int) (*EgressInfo, error) {
 	return nil, lastErr
 }
 
+// parseProbe turns a provider response into EgressInfo.
 func parseProbe(url, body string) *EgressInfo {
 	if strings.Contains(url, "ipinfo.io") {
 		var data struct {
@@ -93,7 +105,13 @@ func parseProbe(url, body string) *EgressInfo {
 		if json.Unmarshal([]byte(body), &data) != nil {
 			return nil
 		}
-		return &EgressInfo{IP: data.IP, Region: data.Country, City: data.City, Org: data.Org, Timezone: data.Timezone, Source: "IPinfo"}
+		info := &EgressInfo{
+			IP: data.IP, Region: data.Country, Country: data.Country, City: data.City,
+			Timezone: data.Timezone, Source: "IPinfo",
+		}
+		// ipinfo returns the ASN inside the org string as "AS1234 Name".
+		info.ASN, info.Org = splitASN(data.Org)
+		return info
 	}
 	if strings.Contains(url, "ifconfig.me") || strings.Contains(url, "icanhazip.com") {
 		source := "ifconfig.me"
@@ -111,7 +129,27 @@ func parseProbe(url, body string) *EgressInfo {
 			info.IP = strings.TrimPrefix(line, "ip=")
 		case strings.HasPrefix(line, "loc="):
 			info.Region = strings.TrimPrefix(line, "loc=")
+			info.Country = info.Region
 		}
 	}
 	return &info
+}
+
+// splitASN separates a leading "AS<number>" from the provider name.
+//
+// The ASN is only reported when the token really is numeric. Copying the whole
+// org string into an ASN field would present a company name as a registered
+// number, which is the kind of invented detail this build removes.
+func splitASN(org string) (asn, rest string) {
+	fields := strings.Fields(org)
+	if len(fields) == 0 {
+		return "", ""
+	}
+	token := fields[0]
+	if strings.HasPrefix(strings.ToUpper(token), "AS") {
+		if _, err := strconv.Atoi(token[2:]); err == nil {
+			return strings.ToUpper(token), strings.Join(fields[1:], " ")
+		}
+	}
+	return "", org
 }

@@ -3,94 +3,159 @@ package main
 import (
 	"context"
 	"fmt"
-	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"ProcCage/internal/channel"
 	"ProcCage/internal/config"
 	"ProcCage/internal/control"
 	"ProcCage/internal/discovery"
 	"ProcCage/internal/engine"
 	"ProcCage/internal/fallback"
+	"ProcCage/internal/icons"
 	"ProcCage/internal/launcher"
 	"ProcCage/internal/mihomo"
 	"ProcCage/internal/relay"
 	"ProcCage/internal/tray"
-	"ProcCage/internal/winexec"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
-// ViewState 是前端三态：online / offline / drift
-type ViewState struct {
-	Mode            string       `json:"mode"` // online | offline | drift
-	Badge           string       `json:"badge"`
-	ClashText       string       `json:"clashText"`
-	ClashOK         bool         `json:"clashOK"`
-	Region          string       `json:"region"`
-	IPLocked        bool         `json:"ipLocked"`
-	SystemProxy     bool         `json:"systemProxy"`
-	TUN             bool         `json:"tun"`
-	Apps            []config.App `json:"apps"`
-	EngineAlive     bool         `json:"engineAlive"`
-	DriftFrom       string       `json:"driftFrom"`
-	DriftTo         string       `json:"driftTo"`
-	LastError       string       `json:"lastError"`
-	ClashPort       int          `json:"clashPort"`
-	KillSwitch      bool         `json:"killSwitch"`
-	BlockUDP        bool         `json:"blockUDP"`
-	BlockIPv6       bool         `json:"blockIPv6"`
-	SilentStart     bool         `json:"silentStart"`
-	EgressIP        string       `json:"egressIP"`
-	EgressRegion    string       `json:"egressRegion"`
-	EgressCity      string       `json:"egressCity"`
-	EgressOrg       string       `json:"egressOrg"`
-	EgressTimezone  string       `json:"egressTimezone"`
-	EgressSource    string       `json:"egressSource"`
-	EgressCheckedAt string       `json:"egressCheckedAt"`
-	EgressError     string       `json:"egressError"`
+// version is the product version reported in the settings page.
+const version = "1.0.0"
 
-	// Node group state. Only the dedicated ProcCage group is ever reported or
-	// modified, so an existing Clash setup is not disturbed.
-	NodeGroupReady bool     `json:"nodeGroupReady"`
-	NodeCurrent    string   `json:"nodeCurrent"`
-	NodeMembers    []string `json:"nodeMembers"`
-	NodePort       int      `json:"nodePort"`
-	NodeError      string   `json:"nodeError"`
+// AppRuntimeState is the four-way state each configured application can be in.
+// It is derived from real process and guard checks on every poll, never from a
+// stored flag, so a stale UI cannot claim protection that is not there.
+type AppRuntimeState string
+
+const (
+	// AppStopped means no process of this application is running.
+	AppStopped AppRuntimeState = "stopped"
+	// AppIsolated means ProcCage launched it and its guard rules are in force.
+	AppIsolated AppRuntimeState = "isolated"
+	// AppUnmanaged means the application is running but was not launched by
+	// ProcCage, so no hook is installed and traffic is blocked rather than
+	// proxied. The user must close it and start it through ProcCage.
+	AppUnmanaged AppRuntimeState = "unmanaged"
+	// AppBlocked means the application cannot reach the network right now:
+	// the channel is paused, a conflict is in force, or the channel is down.
+	AppBlocked AppRuntimeState = "blocked"
+)
+
+// AppView is one row of the application list, with the single primary action
+// the UI should offer.
+type AppView struct {
+	Name      string          `json:"name"`
+	ExePath   string          `json:"exePath"`
+	Enabled   bool            `json:"enabled"`
+	State     AppRuntimeState `json:"state"`
+	// Icon is a PNG data URI extracted from the executable, empty when the
+	// extraction failed and the UI must draw a neutral default instead.
+	Icon string `json:"icon"`
+	StateText string          `json:"stateText"`
+	// Action is the single primary button: "start" or "restart".
+	Action  string `json:"action"`
+	CanStop bool   `json:"canStop"`
+}
+
+// EgressView separates the measured exit from protection state. A failed
+// metadata query is not a protection failure, and a successful one is not a
+// protection success.
+type EgressView struct {
+	IP        string `json:"ip"`
+	Region    string `json:"region"`
+	City      string `json:"city"`
+	Country   string `json:"country"`
+	Org       string `json:"org"`
+	ASN       string `json:"asn"`
+	NetType   string `json:"netType"`
+	Source    string `json:"source"`
+	CheckedAt string `json:"checkedAt"`
+	// Stale marks values from an earlier successful sample after a failed
+	// query. Unknown (never sampled) is a different case with an empty IP.
+	Stale bool `json:"stale"`
+	// Error explains why the latest metadata query failed.
+	Error string `json:"error"`
+	// VerifyError is a channel verification failure, which is not the same
+	// condition as a metadata query failure.
+	VerifyError string `json:"verifyError"`
+}
+
+// ViewState 是前端唯一的状态来源
+type ViewState struct {
+	Guard         channel.GuardState `json:"guard"`
+	GuardText     string             `json:"guardText"`
+	ChannelState  channel.State      `json:"channelState"`
+	ChannelTitle  string             `json:"channelTitle"`
+	ChannelDetail string             `json:"channelDetail"`
+	NeedsScript   bool               `json:"needsScript"`
+
+	NodeSelected string   `json:"nodeSelected"`
+	NodePending  string   `json:"nodePending"`
+	NodeMembers  []string `json:"nodeMembers"`
+	NodePort     int      `json:"nodePort"`
+	NodeError    string   `json:"nodeError"`
+
+	ClashConnected bool   `json:"clashConnected"`
+	ClashPort      int    `json:"clashPort"`
+	ConnectMode    string `json:"connectMode"`
+	ControllerAddr string `json:"controllerAddr"`
+	Conflict       string `json:"conflict"`
+	TUN            bool   `json:"tun"`
+	SystemProxy    bool   `json:"systemProxy"`
+	EngineAlive    bool   `json:"engineAlive"`
+	GuardRules     int    `json:"guardRules"`
+
+	Apps        []AppView  `json:"apps"`
+	Egress      EgressView `json:"egress"`
+	LastError   string     `json:"lastError"`
+	SilentStart bool       `json:"silentStart"`
+	Version     string     `json:"version"`
 }
 
 // App 是绑定到前端的后端对象
 type App struct {
-	ctx          context.Context
-	mu           sync.Mutex
-	applyMu      sync.Mutex
-	refreshMu    sync.Mutex
-	egressMu     sync.Mutex
-	cfgDir       string
-	binDir       string
-	store        *config.Store
-	cfg          *config.AppConfig
-	relay        *relay.Relay
-	launcher     *launcher.Launcher
-	firewall     *fallback.Firewall
-	tray         *tray.Tray
-	state        ViewState
-	lastIP       string
+	ctx       context.Context
+	mu        sync.Mutex
+	applyMu   sync.Mutex
+	refreshMu sync.Mutex
+	egressMu  sync.Mutex
+	launchMu  sync.Mutex
+	cfgDir    string
+	binDir    string
+	store     *config.Store
+	cfg       *config.AppConfig
+	relay     *relay.Relay
+	launcher  *launcher.Launcher
+	firewall  *fallback.Firewall
+	tray      *tray.Tray
+	state     ViewState
+	lastIP    string
+
 	driftLatched bool
 	// relayUpstream records the port the running relay dials, so egress samples
 	// can be discarded when the upstream changed mid-probe.
 	relayUpstream int
-	stopCh        chan struct{}
-	winVisible    atomic.Bool
-	closing       atomic.Bool
-	// managed tracks the processes ProcCage launched, so shutdown can stop them
-	// and the UI can show what is currently under management.
+	// verifySeq counts channel verifications. A sample that started before a
+	// switch is discarded rather than published as the new exit.
+	verifySeq atomic.Int64
+	stopCh    chan struct{}
+	winVisible atomic.Bool
+	closing    atomic.Bool
+	// managed tracks the processes ProcCage launched.
 	managed map[string]*launcher.Process
+	// switching blocks the poll while a node change is applied, so a
+	// half-applied transition is never reported.
+	switching atomic.Bool
+	// pendingNode is the node highlighted in the picker but not yet applied.
+	pendingNode string
+	// icons extracts real executable icons for the app list, with its own cache.
+	icons *icons.Library
 }
 
 func NewApp() *App {
@@ -101,17 +166,18 @@ func NewApp() *App {
 	base := filepath.Dir(exe)
 	cfgDir := filepath.Join(base, "data")
 	binDir := filepath.Join(base, "bin")
-	_ = os.MkdirAll(cfgDir, 0755)
-	_ = os.MkdirAll(binDir, 0755)
+	_ = os.MkdirAll(cfgDir, 0o755)
+	_ = os.MkdirAll(binDir, 0o755)
 
 	a := &App{
 		cfgDir:   cfgDir,
 		binDir:   binDir,
 		store:    config.NewStore(cfgDir),
 		firewall: fallback.New(),
-		state:    ViewState{Apps: []config.App{}},
+		state:    ViewState{Apps: []AppView{}, NodeMembers: []string{}},
 		stopCh:   make(chan struct{}),
 		managed:  map[string]*launcher.Process{},
+		icons:    icons.New(),
 	}
 	if l, err := launcher.New(filepath.Join(binDir, "hook64.dll")); err == nil {
 		a.launcher = l
@@ -129,7 +195,8 @@ func (a *App) startup(ctx context.Context) {
 	}
 	a.mu.Lock()
 	if cfg == nil {
-		cfg = &config.AppConfig{ClashPort: 7890, KillSwitch: true, BlockUDP: true, BlockIPv6: true, Apps: []config.App{}}
+		cfg = &config.AppConfig{ClashPort: 7897, ConnectMode: config.ModeAuto, Apps: []config.App{}}
+		config.Normalize(cfg)
 	}
 	if os.IsNotExist(configStatErr) && err == nil {
 		cfg.Apps = discovery.Running()
@@ -138,8 +205,9 @@ func (a *App) startup(ctx context.Context) {
 				cfg.Apps[i].Processes = engine.ScanProcesses(cfg.Apps[i].ExePath, 3)
 			}
 		}
-		// Probe common Clash ports only on first launch; explicit settings are preserved.
-		for _, port := range []int{7890, 7897, 7891, 1080} {
+		// Probe common Clash ports only on first launch, and only to report
+		// whether Clash runs; the value is never used as an upstream.
+		for _, port := range []int{7897, 7890, 7891, 1080} {
 			if ok, _ := control.ClashAlive(port); ok {
 				cfg.ClashPort = port
 				break
@@ -157,53 +225,78 @@ func (a *App) startup(ctx context.Context) {
 			runtime.WindowHide(ctx)
 		}
 	}
-	// 托盘：点击切换窗口显示
 	a.winVisible.Store(true)
-	a.tray = tray.New(a.toggleWindow, a.toggleWindow)
+	a.tray = tray.New(a.showWindow, a.showWindow, a.openSettings, a.Quit)
 	go func() { _ = a.tray.Run() }()
 
-	// 控制面轮询 + 出口信息
 	go a.pollLoop()
-	go a.watchClash()
 	go a.egressInfoLoop()
 
-	// Start the relay before announcing readiness: the hook refuses to redirect
-	// anything until the shared block says the relay is up, so this ordering is
-	// what keeps the first launched process from leaking.
 	go func() {
 		if err := a.startRelay(); err != nil {
-			a.setError(err.Error())
-			a.mu.Lock()
-			a.state.Mode = "offline"
-			a.state.Badge = "中继未就绪"
-			a.mu.Unlock()
-		}
-		if err := a.ensureGuard(); err != nil {
 			a.setError(err.Error())
 		}
 		a.refresh()
 	}()
 }
 
-// startRelay brings up the local relay pointed at the configured Clash port.
+// ---- channel ----
+
+// channelTarget decides the single port managed traffic may dial.
+//
+// There is no fallback to the user's own mixed port. When the dedicated
+// listener is absent this returns 0 and protection is refused, because dialling
+// the main port would carry managed traffic on a channel where the dedicated
+// node selection has no effect. That is a silent loss of isolation, so it is a
+// failure rather than a degraded success.
+func (a *App) channelTarget() int {
+	a.mu.Lock()
+	cached := a.relayUpstream
+	configured := a.cfg.NodePort
+	a.mu.Unlock()
+
+	if configured > 0 {
+		return configured
+	}
+	if cached > 0 {
+		return cached
+	}
+	if ok, _ := control.ClashAlive(mihomo.ManagedPort); ok {
+		return mihomo.ManagedPort
+	}
+	return 0
+}
+
+// vergeConfig loads the controller configuration using the current mode.
+func (a *App) vergeConfig() (mihomo.LocalConfig, error) {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return mihomo.LocalConfig{}, fmt.Errorf("无法找到 Clash 配置目录")
+	}
+	a.mu.Lock()
+	manual := a.cfg.ConnectMode == config.ModeManual
+	addr := a.cfg.ControllerAddr
+	secret := a.cfg.ControllerSecret
+	a.mu.Unlock()
+	return mihomo.Resolve(filepath.Join(dir, "io.github.clash-verge-rev.clash-verge-rev"), manual, addr, secret)
+}
+
 func (a *App) startRelay() error {
 	a.applyMu.Lock()
 	defer a.applyMu.Unlock()
 	if a.relay != nil {
 		return nil
 	}
-	a.mu.Lock()
-	blockUDP, blockIPv6 := a.cfg.BlockUDP, a.cfg.BlockIPv6
-	a.mu.Unlock()
-	port := a.resolveUpstream()
-	opts := relay.Options{
-		Upstream:  fmt.Sprintf("127.0.0.1:%d", port),
-		BlockUDP:  blockUDP,
-		BlockIPv6: blockIPv6,
-		FakeDNS:   true,
+	port := a.channelTarget()
+	if port == 0 {
+		return fmt.Errorf("专用入口未建立，拒绝启动中继")
 	}
-
-	r, err := relay.Start(opts)
+	r, err := relay.Start(relay.Options{
+		Upstream:  fmt.Sprintf("127.0.0.1:%d", port),
+		BlockUDP:  true,
+		BlockIPv6: true,
+		FakeDNS:   true,
+	})
 	if err != nil {
 		return fmt.Errorf("启动本地中继失败: %w", err)
 	}
@@ -211,13 +304,11 @@ func (a *App) startRelay() error {
 	a.relay = r
 	a.relayUpstream = port
 	a.state.EngineAlive = true
-	a.state.ClashText = fmt.Sprintf("中继 :%d → Clash :%d", r.Port(), port)
 	a.mu.Unlock()
 	return nil
 }
 
-// stopRelay tears the relay down. After this the hook has nothing to talk to,
-// so managed applications fail closed.
+// stopRelay tears the relay down; managed applications then fail closed.
 func (a *App) stopRelay() {
 	a.applyMu.Lock()
 	defer a.applyMu.Unlock()
@@ -226,31 +317,87 @@ func (a *App) stopRelay() {
 		a.relay = nil
 	}
 	a.mu.Lock()
+	a.relayUpstream = 0
 	a.state.EngineAlive = false
 	a.mu.Unlock()
 }
 
-// ensureGuard installs the permanent outbound block for every managed executable.
-// This is the layer that holds even if a process is started without the hook.
-func (a *App) ensureGuard() error {
-	// Read the switch under the lock. It is written by SetConfig under the same
-	// mutex, so the unlocked read this used to do was a genuine data race, not
-	// just an ordering preference.
-	a.mu.Lock()
-	killSwitch := a.cfg.KillSwitch
-	cfgCopy := *a.cfg
-	cfgCopy.Apps = append([]config.App(nil), a.cfg.Apps...)
-	a.mu.Unlock()
-	if !killSwitch {
-		return a.firewall.RemoveAll()
+// pauseRelay drops live connections and stops forwarding.
+func (a *App) pauseRelay() {
+	a.applyMu.Lock()
+	r := a.relay
+	a.applyMu.Unlock()
+	if r != nil {
+		r.Pause()
 	}
-	return a.firewall.EnsureBlocked(managedPaths(&cfgCopy))
 }
 
-func (a *App) toggleWindow() {
-	// 托盘单击总是显示窗口；隐藏通过点 X（HideWindowOnClose）实现
+func (a *App) resumeRelay() {
+	a.applyMu.Lock()
+	r := a.relay
+	a.applyMu.Unlock()
+	if r != nil {
+		r.Resume()
+	}
+}
+
+// ---- guard rules ----
+
+func (a *App) guardPaths() []string {
+	a.mu.Lock()
+	cfg := *a.cfg
+	cfg.Apps = append([]config.App(nil), a.cfg.Apps...)
+	a.mu.Unlock()
+	return managedPaths(&cfg)
+}
+
+// managedPaths expands the configured applications into blockable paths.
+//
+// Only paths inside an application's own install directory are returned, and
+// shared tools are excluded by name, so a generated rule can never cut an
+// unrelated program that happens to use the same interpreter.
+func managedPaths(cfg *config.AppConfig) []string {
+	paths := []string{}
+	seen := map[string]bool{}
+	for _, app := range cfg.Apps {
+		if !app.Enabled {
+			continue
+		}
+		for _, p := range engine.GuardPaths(app, 3) {
+			key := strings.ToLower(p)
+			if !seen[key] {
+				seen[key] = true
+				paths = append(paths, p)
+			}
+		}
+	}
+	return paths
+}
+
+// ensureGuard installs the permanent outbound block and confirms it is in
+// force. Installing and being in force are different claims, and only the
+// second one may be shown to the user.
+func (a *App) ensureGuard() error {
+	paths := a.guardPaths()
+	if len(paths) == 0 {
+		return a.firewall.RemoveAll()
+	}
+	if err := a.firewall.EnsureBlocked(paths); err != nil {
+		return err
+	}
+	return a.firewall.VerifyBlocked(paths)
+}
+
+func (a *App) showWindow() {
 	runtime.WindowShow(a.ctx)
 	a.winVisible.Store(true)
+}
+
+func (a *App) openSettings() {
+	a.showWindow()
+	if a.ctx != nil {
+		runtime.EventsEmit(a.ctx, "navigate", "settings")
+	}
 }
 
 func (a *App) setError(msg string) {
@@ -259,7 +406,6 @@ func (a *App) setError(msg string) {
 	a.mu.Unlock()
 }
 
-// pollLoop 每 2 秒检测状态变化
 func (a *App) pollLoop() {
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
@@ -273,7 +419,6 @@ func (a *App) pollLoop() {
 	}
 }
 
-// egressInfoLoop collects optional display metadata independently of protection.
 func (a *App) egressInfoLoop() {
 	a.updateEgressInfo()
 	ticker := time.NewTicker(5 * time.Minute)
@@ -288,68 +433,55 @@ func (a *App) egressInfoLoop() {
 	}
 }
 
-// resolveUpstream decides once which SOCKS port ProcCage dials, then keeps it
-// for the process lifetime. Re-deciding on every call would let the upstream
-// drift under a managed connection: if the dedicated listener came up late, a
-// later call would silently move ProcCage traffic back onto the user's main
-// port, where the dedicated group selection has no effect.
-//
-// Order: an explicit NodePort always wins (a configured port that is down is a
-// real failure, reported as offline rather than masked by a fallback); then the
-// well-known extension port if it answers; then the user's ClashPort.
-func (a *App) resolveUpstream() int {
-	a.mu.Lock()
-	if a.relayUpstream > 0 {
-		port := a.relayUpstream
-		a.mu.Unlock()
-		return port
-	}
-	configured := a.cfg.NodePort
-	clashPort := a.cfg.ClashPort
-	a.mu.Unlock()
-
-	port := 0
-	switch {
-	case configured > 0:
-		port = configured
-	case func() bool { ok, _ := control.ClashAlive(mihomo.ManagedPort); return ok }():
-		port = mihomo.ManagedPort
-	default:
-		port = clashPort
-	}
-	a.mu.Lock()
-	a.relayUpstream = port
-	a.mu.Unlock()
-	return port
-}
-
+// updateEgressInfo samples the exit through the dedicated channel. The sample
+// is discarded when the channel changed while it was in flight, because the
+// values would describe the previous node while the UI claims the new one.
 func (a *App) updateEgressInfo() {
 	a.egressMu.Lock()
 	defer a.egressMu.Unlock()
-	port := a.resolveUpstream()
-	info, err := control.ProbeEgress(port)
-	a.mu.Lock()
-	if port != a.upstreamPortLocked() {
-		// The upstream moved while the probe was in flight; the sample describes
-		// the wrong egress, so it must not be published.
+
+	port := a.channelTarget()
+	if port == 0 {
+		a.mu.Lock()
+		a.state.Egress.VerifyError = "专用入口不可用"
+		a.state.Egress.Error = ""
 		a.mu.Unlock()
+		a.notifyFrontend()
 		return
 	}
-	if err != nil {
-		a.state.EgressError = "查询失败，显示上次结果"
-		if a.state.EgressCheckedAt == "" {
-			a.state.EgressError = "暂无出口信息"
-		}
-	} else {
-		a.state.EgressIP = info.IP
-		a.state.EgressRegion = info.Region
-		a.state.EgressCity = info.City
-		a.state.EgressOrg = info.Org
-		a.state.EgressTimezone = info.Timezone
-		a.state.EgressSource = info.Source
-		a.state.EgressCheckedAt = time.Now().Format("2006-01-02 15:04:05")
-		a.state.EgressError = ""
+	seq := a.verifySeq.Load()
+	info, err := control.ProbeEgress(port)
+	if a.verifySeq.Load() != seq {
+		return
 	}
+
+	a.mu.Lock()
+	if err != nil {
+		// Distinguish "never succeeded" from "this sample failed": showing old
+		// data without marking it is how a stale exit masquerades as current.
+		if a.state.Egress.IP == "" {
+			a.state.Egress.Error = "未知：尚未成功获取出口信息"
+		} else {
+			a.state.Egress.Error = "查询失败，显示上次成功结果"
+			a.state.Egress.Stale = true
+		}
+		a.mu.Unlock()
+		a.notifyFrontend()
+		return
+	}
+	eg := &a.state.Egress
+	eg.IP = info.IP
+	eg.Region = info.Region
+	eg.City = info.City
+	eg.Country = info.Country
+	eg.Org = info.Org
+	eg.ASN = info.ASN
+	eg.NetType = info.NetType
+	eg.Source = info.Source
+	eg.CheckedAt = time.Now().Format("2006-01-02 15:04:05")
+	eg.Stale = false
+	eg.Error = ""
+	a.lastIP = info.IP
 	a.mu.Unlock()
 	a.notifyFrontend()
 }
@@ -357,148 +489,191 @@ func (a *App) updateEgressInfo() {
 // RefreshEgress requests a fresh proxy-only metadata sample.
 func (a *App) RefreshEgress() ViewState { a.updateEgressInfo(); return a.GetState() }
 
-// watchClash is independent of the slower public-IP probe. It blocks managed
-// paths as soon as a SOCKS health check fails and serializes with engine changes.
-func (a *App) watchClash() {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	failed := false
-	for {
-		select {
-		case <-a.stopCh:
-			return
-		case <-ticker.C:
-		}
-		a.mu.Lock()
-		enabled := a.cfg.KillSwitch
-		a.mu.Unlock()
-		if !enabled {
-			failed = false
-			continue
-		}
-		// Probe the port ProcCage actually dials, not the user's main port.
-		// With a dedicated listener the main port can be down while the
-		// dedicated one is fine, and probing the wrong one would report the
-		// upstream as offline and block traffic that is in fact working.
-		port := a.resolveUpstream()
-		ok, _ := control.ClashAlive(port)
-		if ok {
-			failed = false
-			continue
-		}
-		if failed {
-			continue
-		}
-		failed = true
-		a.mu.Lock()
-		a.state.Mode = "offline"
-		a.state.ClashOK = false
-		a.state.Badge = "上游离线"
-		a.state.ClashText = fmt.Sprintf("Clash :%d 无响应", port)
-		if a.state.EgressCheckedAt != "" {
-			a.state.EgressError = "代理离线 · 显示上次结果"
-		} else {
-			a.state.EgressError = "代理离线 · 暂无出口信息"
-		}
-		a.mu.Unlock()
-		_ = a.ApplyState("offline")
-		a.notifyFrontend()
-	}
-}
-
-// watchRelay is retained as a no-op reference for the watchdog behaviour that
-// was removed: the relay is restarted on demand by ApplyState and startRelay,
-// and an idle poller that re-created it behind the caller's back only raced
-// with configuration changes. Deleted rather than left unused.
-
-// relayUnavailable reports whether protection is currently degraded.
-func (a *App) relayUnavailable() bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.relay == nil
-}
-
-// refresh 检测 Clash / 系统代理 / TUN / 出口 IP，决定状态机
+// refresh reconciles every real observation into one consistent state.
 func (a *App) refresh() {
 	a.refreshMu.Lock()
 	defer a.refreshMu.Unlock()
+	if a.switching.Load() {
+		return
+	}
+
 	a.mu.Lock()
 	cfgCopy := *a.cfg
 	cfgCopy.Apps = append([]config.App(nil), a.cfg.Apps...)
 	cfg := &cfgCopy
-	prevMode := a.state.Mode
 	driftLatched := a.driftLatched
 	a.mu.Unlock()
-	if cfg == nil {
-		return
+
+	clashRunning, _ := control.ClashAlive(cfg.ClashPort)
+	target := a.channelTarget()
+	entryAlive := false
+	if target > 0 {
+		entryAlive, _ = control.ClashAlive(target)
 	}
 
-	// Everything downstream uses the port ProcCage actually dials. With a
-	// dedicated listener the user's main port may be down while the dedicated
-	// one is healthy, so probing the configured port would report a working
-	// setup as offline.
-	upstreamPort := a.resolveUpstream()
-	alive, _ := control.ClashAlive(upstreamPort)
-	var egress *control.EgressInfo
-	if alive && cfg.LockedIP != "" {
-		egress, _ = control.ProbeEgress(upstreamPort)
+	facts := channel.Facts{ClashRunning: clashRunning, EntryAlive: entryAlive}
+	if entryAlive {
+		if group, err := a.readManagedGroup(); err != nil {
+			facts.GroupFound = false
+		} else {
+			facts.GroupFound = true
+			facts.GroupIsSelector = strings.EqualFold(group.Type, "Selector")
+			facts.GroupMembers = len(group.All)
+			facts.GroupCurrent = group.Current
+		}
+	}
+	dec := channel.Decide(facts)
+	conflict := channel.Conflict{TUN: control.TunOn(), SystemProxy: control.SystemProxyOn()}
+
+	// A conflict blocks protection without touching the user's machine: the
+	// channel is paused, not stopped, so the selected node and the last exit
+	// stay visible while nothing is forwarded.
+	guardState := channel.GuardActive
+	verifyErr := ""
+	if conflict.Any() {
+		a.pauseRelay()
+		guardState = channel.GuardBlocking
+	} else {
+		a.resumeRelay()
 	}
 
-	systemProxy := control.SystemProxyOn()
-	tun := control.TunOn()
-
-	egressIP := ""
-	if egress != nil {
-		egressIP = egress.IP
+	guardRules := 0
+	if a.relay != nil && dec.Ready && !conflict.Any() {
+		if err := a.ensureGuard(); err != nil {
+			guardState = channel.GuardError
+			verifyErr = err.Error()
+			a.setError(err.Error())
+		}
+	} else {
+		// Fail closed: without a verified channel the guard rules must still be
+		// in force so nothing escapes unproxied.
+		if err := a.firewall.EnsureBlocked(a.guardPaths()); err != nil {
+			a.setError(err.Error())
+		}
+		if conflict.Any() || !dec.Ready || a.relay == nil {
+			guardState = channel.GuardBlocking
+		}
 	}
-	newMode, badge, latch := decideMode(alive, cfg.KillSwitch, cfg.LockedIP, egressIP, driftLatched)
-	if latch {
-		a.mu.Lock()
-		a.driftLatched = true
-		a.mu.Unlock()
+	if n, err := a.firewall.CountRules(); err == nil {
+		guardRules = n
+	}
+
+	if guardState == channel.GuardActive && cfg.LockedIP != "" {
+		if ip := a.state.Egress.IP; ip != "" {
+			if ip != cfg.LockedIP || driftLatched {
+				a.driftLatched = true
+				guardState = channel.GuardBlocking
+			}
+		} else {
+			// A lock cannot be confirmed without a measured exit.
+			guardState = channel.GuardError
+			verifyErr = "出口验证失败"
+		}
 	}
 
 	a.mu.Lock()
 	st := &a.state
-	st.ClashOK = alive
-	st.SystemProxy = systemProxy
-	st.TUN = tun
-	st.EngineAlive = a.relay != nil
-	if !st.EngineAlive {
-		badge = "中继未就绪"
-	}
-	st.IPLocked = cfg.LockedIP != ""
-	st.Region = cfg.LockedRegion
-	if egress != nil {
-		a.lastIP = egress.IP
-	}
-	if cfg.LockedIP != "" {
-		st.ClashText = fmt.Sprintf("Clash :%d", upstreamPort)
-	}
-	if newMode == "online" {
-		st.ClashText = fmt.Sprintf("Clash :%d", upstreamPort)
-	} else if newMode == "offline" && !alive {
-		st.ClashText = fmt.Sprintf("Clash :%d 无响应", upstreamPort)
-	} else if newMode == "offline" {
-		st.ClashText = "出口检测失败，已暂停放行"
-	} else if newMode == "drift" {
-		st.DriftFrom = cfg.LockedRegion + " · " + cfg.LockedIP
-		st.DriftTo = egress.Region + " · " + egress.IP
-	}
-	st.Mode = newMode
-	st.Badge = badge
-	st.Apps = cfg.Apps
+	st.ChannelState = dec.State
+	st.ChannelTitle = dec.Title
+	st.ChannelDetail = dec.Detail
+	st.NeedsScript = dec.NeedsScript
+	st.NodeSelected = facts.GroupCurrent
+	st.NodePort = target
+	st.ClashConnected = clashRunning
 	st.ClashPort = cfg.ClashPort
-	st.KillSwitch = cfg.KillSwitch
-	st.BlockUDP = cfg.BlockUDP
-	st.BlockIPv6 = cfg.BlockIPv6
+	st.ConnectMode = cfg.ConnectMode
+	st.ControllerAddr = cfg.ControllerAddr
+	st.TUN = conflict.TUN
+	st.SystemProxy = conflict.SystemProxy
+	st.Conflict = conflict.Describe()
+	st.EngineAlive = anatomyAlive(a.relay)
 	st.SilentStart = cfg.SilentStart
+	st.Version = version
+	st.Guard = guardState
+	st.GuardRules = guardRules
+	st.Egress.VerifyError = verifyErr
+	st.GuardText = guardText(guardState, st.Conflict, dec.Title, clashRunning, st.EngineAlive)
+	st.Apps = a.appViewsLocked(cfg)
 	a.mu.Unlock()
 
-	if newMode != prevMode || a.relayUnavailable() {
-		_ = a.ApplyState(newMode)
-	}
 	a.notifyFrontend()
+}
+
+// anatomyAlive reports whether the relay object exists. It is a small helper so
+// the relay pointer is read under the state lock rather than bare.
+func anatomyAlive(r *relay.Relay) bool { return r != nil }
+
+// guardText produces the accurate top-bar sentence. Each distinct cause gets
+// its own sentence; a single "隔离环境正常" label hid the case where an
+// application was running unmanaged, which is the opposite of protected.
+func guardText(g channel.GuardState, conflict, channelTitle string, clashConnected, engineAlive bool) string {
+	switch g {
+	case channel.GuardActive:
+		return "专用通道正常"
+	case channel.GuardError:
+		return "保护状态异常"
+	case channel.GuardBlocking:
+		if conflict != "" {
+			return "环境冲突 · 已阻断"
+		}
+		if !clashConnected {
+			return "代理离线 · 已阻断"
+		}
+		if !engineAlive {
+			return "中继未就绪 · 已阻断"
+		}
+		if channelTitle != "" && channelTitle != "专用通道正常" {
+			return channelTitle + " · 已阻断"
+		}
+		return "受管网络已暂停 · 已阻断"
+	}
+	return "保护状态异常"
+}
+
+// appViewsLocked builds the list rows. Caller holds a.mu.
+func (a *App) appViewsLocked(cfg *config.AppConfig) []AppView {
+	out := make([]AppView, 0, len(cfg.Apps))
+	blocking := a.state.Guard == channel.GuardBlocking || a.state.Guard == channel.GuardError
+	for _, app := range cfg.Apps {
+		view := AppView{Name: app.Name, ExePath: app.ExePath, Enabled: app.Enabled}
+		// A zero App (as constructed by tests, or if NewApp failed partway) must
+		// still render rows; an icon is decoration, so its absence degrades to
+		// the drawn default instead of panicking.
+		if a.icons != nil {
+			view.Icon = a.icons.DataURI(app.ExePath)
+		}
+		running := anyProcessRunning(app)
+		hosted := a.managed[app.Name] != nil
+		switch {
+		case !app.Enabled:
+			view.State = AppStopped
+			view.StateText = "已停用"
+			view.Action = "start"
+		case hosted && blocking:
+			view.State = AppBlocked
+			view.StateText = "运行中 · 已阻断"
+			view.Action = "restart"
+			view.CanStop = true
+		case hosted:
+			view.State = AppIsolated
+			view.StateText = "运行中 · 已隔离"
+			view.Action = "restart"
+			view.CanStop = true
+		case running:
+			// A process ProcCage did not start has no hook, so it is blocked by
+			// the guard rules rather than proxied. Saying so is the point: it is
+			// not isolated and must not be labelled as such.
+			view.State = AppUnmanaged
+			view.StateText = "运行中 · 未受管"
+			view.Action = "restart"
+		default:
+			view.State = AppStopped
+			view.StateText = "未运行"
+			view.Action = "start"
+		}
+		out = append(out, view)
+	}
+	return out
 }
 
 func (a *App) notifyFrontend() {
@@ -511,14 +686,7 @@ func (a *App) notifyFrontend() {
 	runtime.EventsEmit(a.ctx, "state", st)
 }
 
-// ApplyState reconciles the two protection layers for the given mode.
-//
-// With the inline hook the layers no longer conflict: the hook rewrites the
-// destination to loopback before the packet reaches WFP, so a permanent
-// outbound block can stay in force during normal operation and still let the
-// relay traffic through. There is therefore nothing to toggle per mode; this
-// function only ensures the relay is running and the guard rules match the
-// current application set.
+// ApplyState is kept for callers that want an explicit reconciliation.
 func (a *App) ApplyState(mode string) error {
 	if a.closing.Load() {
 		return fmt.Errorf("程序正在退出")
@@ -537,9 +705,9 @@ func (a *App) ApplyState(mode string) error {
 	return nil
 }
 
-// decideMode maps observed network facts to a display mode. It is pure so the
-// state machine can be unit tested without a live Clash or engine.
-// It returns the mode, the badge text, and whether drift should be latched.
+// decideMode is retained for the existing unit tests. The five-way channel
+// state is produced by channel.Decide; this wrapper keeps the older assertions
+// meaning the same thing.
 func decideMode(alive, killSwitch bool, lockedIP, egressIP string, driftLatched bool) (mode, badge string, latch bool) {
 	if !alive {
 		if killSwitch {
@@ -548,64 +716,15 @@ func decideMode(alive, killSwitch bool, lockedIP, egressIP string, driftLatched 
 		return "offline", "Clash 未运行", false
 	}
 	if lockedIP == "" {
-		return "online", "规则未验证", false
+		return "online", "专用通道正常", false
 	}
 	if egressIP == "" {
-		// A failed probe must not be read as "still matching the lock".
 		return "offline", "出口检测失败", false
 	}
 	if egressIP != lockedIP || driftLatched {
 		return "drift", "IP 漂移", true
 	}
-	// The exit IP matched the lock, so the lock is actually verified here. The
-	// old text said "规则未验证", which understated a confirmed state.
 	return "online", "出口已锁定", false
-}
-
-// managedPaths maps the scanned process names back to actual files for firewall rules.
-func managedPaths(cfg *config.AppConfig) []string {
-	paths := []string{}
-	seen := map[string]bool{}
-	for _, app := range cfg.Apps {
-		if !app.Enabled {
-			continue
-		}
-		wanted := map[string]bool{}
-		for _, name := range app.Processes {
-			wanted[strings.ToLower(name)] = true
-		}
-		add := func(path string) {
-			key := strings.ToLower(path)
-			if !seen[key] {
-				seen[key] = true
-				paths = append(paths, path)
-			}
-		}
-		add(app.ExePath)
-		if app.ScanDir {
-			_ = filepath.WalkDir(filepath.Dir(app.ExePath), func(path string, entry fs.DirEntry, err error) error {
-				if err != nil {
-					return nil
-				}
-				rel, err := filepath.Rel(filepath.Dir(app.ExePath), path)
-				if err != nil {
-					return nil
-				}
-				depth := len(strings.Split(filepath.ToSlash(rel), "/"))
-				if entry.IsDir() {
-					if path != filepath.Dir(app.ExePath) && depth >= 3 {
-						return filepath.SkipDir
-					}
-					return nil
-				}
-				if depth <= 3 && wanted[strings.ToLower(entry.Name())] {
-					add(path)
-				}
-				return nil
-			})
-		}
-	}
-	return paths
 }
 
 // ---- 前端绑定 API ----
@@ -615,7 +734,8 @@ func (a *App) GetState() ViewState {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	st := a.state
-	st.Apps = append([]config.App{}, a.cfg.Apps...)
+	st.Apps = append([]AppView{}, a.state.Apps...)
+	st.NodeMembers = append([]string{}, a.state.NodeMembers...)
 	return st
 }
 
@@ -624,418 +744,10 @@ func (a *App) Refresh() ViewState {
 	a.refresh()
 	return a.GetState()
 }
-
-// ToggleApp 切换应用开关
-func (a *App) ToggleApp(name string, enabled bool) ViewState {
-	a.mu.Lock()
-	cfg := a.cfg
-	for i := range cfg.Apps {
-		if cfg.Apps[i].Name == name {
-			cfg.Apps[i].Enabled = enabled
-			break
-		}
-	}
-	if err := a.store.Save(cfg); err != nil {
-		a.state.LastError = "保存配置失败: " + err.Error()
-	}
-	mode := a.state.Mode
-	a.mu.Unlock()
-	_ = a.ApplyState(mode)
-	return a.GetState()
-}
-
-// AddApp 添加应用（含目录扫描）
-func (a *App) AddApp(name, exePath string, scanDir bool) ViewState {
-	if _, err := os.Stat(exePath); err != nil {
-		a.setError("应用路径不存在: " + err.Error())
-		return a.GetState()
-	}
-	procs := []string{filepath.Base(exePath)}
-	if scanDir {
-		procs = engine.ScanProcesses(exePath, 3)
-	}
-	a.mu.Lock()
-	cfg := a.cfg
-	cfg.Apps = append(cfg.Apps, config.App{
-		Name: name, ExePath: exePath, Enabled: true, ScanDir: scanDir, Processes: procs,
-	})
-	if err := a.store.Save(cfg); err != nil {
-		a.state.LastError = "保存配置失败: " + err.Error()
-	}
-	mode := a.state.Mode
-	a.mu.Unlock()
-	_ = a.ApplyState(mode)
-	return a.GetState()
-}
-
-// vergeConfig loads the running Clash Verge configuration. The struct holds the
-// controller secret, so it is never logged or returned to the frontend.
-func vergeConfig() (mihomo.LocalConfig, error) {
-	dir, err := os.UserConfigDir()
-	if err != nil {
-		return mihomo.LocalConfig{}, fmt.Errorf("无法找到 Clash 配置目录")
-	}
-	return mihomo.LoadVergeConfig(filepath.Join(dir, "io.github.clash-verge-rev.clash-verge-rev"))
-}
-
-// ListClashNodes reads node names from the local Clash Verge controller.
-// It does not select a node or alter the user's Clash configuration.
-func (a *App) ListClashNodes() ([]mihomo.Node, error) {
-	cfg, err := vergeConfig()
-	if err != nil {
-		return nil, err
-	}
-	return mihomo.ListNodes(cfg)
-}
-
-// GetNodeGroup reports only the dedicated ProcCage group. The user's other
-// groups are never read here, so the UI cannot accidentally expose or act on
-// them.
-func (a *App) GetNodeGroup() ViewState {
-	a.refreshNodeGroup()
-	return a.GetState()
-}
-
-// refreshNodeGroup re-reads the dedicated group and publishes it into state.
-func (a *App) refreshNodeGroup() {
-	cfg, err := vergeConfig()
-	if err != nil {
-		a.mu.Lock()
-		a.state.NodeGroupReady = false
-		a.state.NodeError = err.Error()
-		a.mu.Unlock()
-		return
-	}
-	group, err := mihomo.ManagedGroup(cfg)
+// appViewsForTest exposes the row builder to tests without a live system.
+func (a *App) appViewsForTest(apps []config.App) []AppView {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if err != nil {
-		a.state.NodeGroupReady = false
-		a.state.NodeCurrent = ""
-		a.state.NodeMembers = nil
-		a.state.NodeError = err.Error()
-		return
-	}
-	members := make([]string, len(group.All))
-	copy(members, group.All)
-	a.state.NodeGroupReady = true
-	a.state.NodeCurrent = group.Current
-	a.state.NodeMembers = members
-	a.state.NodeError = ""
-	a.state.NodePort = a.upstreamPortLocked()
-}
-
-// upstreamPortLocked is the upstreamPort variant safe to call while a.mu is held.
-func (a *App) upstreamPortLocked() int {
-	if a.relayUpstream > 0 {
-		return a.relayUpstream
-	}
-	return a.cfg.ClashPort
-}
-
-// SelectNode switches the dedicated ProcCage group to the named node and
-// restarts the relay so new connections use it. Any node outside that group is
-// rejected by mihomo.SelectNode before a request is sent.
-func (a *App) SelectNode(name string) ViewState {
-	cfg, err := vergeConfig()
-	if err != nil {
-		a.setError(err.Error())
-		return a.GetState()
-	}
-	if err := mihomo.SelectNode(cfg, name); err != nil {
-		a.setError(err.Error())
-		a.mu.Lock()
-		a.state.NodeError = err.Error()
-		a.mu.Unlock()
-		return a.GetState()
-	}
-	a.mu.Lock()
-	a.state.NodeCurrent = name
-	a.state.NodeError = ""
-	a.state.LastError = ""
-	a.mu.Unlock()
-	// No relay restart: relay.handle dials the upstream per connection, so the
-	// next connection a managed process opens already goes through the newly
-	// selected node. Restarting here would only push relayNotReady into the
-	// shared block, making the hook reject new connections for no benefit.
-	a.refreshNodeGroup()
-	a.notifyFrontend()
-	return a.GetState()
-}
-
-// PickExe 使用原生文件对话框，返回真实绝对路径。
-func (a *App) PickExe() (string, error) {
-	return runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{
-		Title: "选择应用程序", Filters: []runtime.FileFilter{{DisplayName: "应用程序 (*.exe)", Pattern: "*.exe"}},
-	})
-}
-
-// ScanPreview 预览扫描到的进程（添加页用）
-func (a *App) ScanPreview(exePath string, scanDir bool) []string {
-	if !scanDir {
-		return []string{filepath.Base(exePath)}
-	}
-	return engine.ScanProcesses(exePath, 3)
-}
-
-// RemoveApp 删除应用
-func (a *App) RemoveApp(name string) ViewState {
-	a.mu.Lock()
-	cfg := a.cfg
-	out := cfg.Apps[:0]
-	for _, app := range cfg.Apps {
-		if app.Name != name {
-			out = append(out, app)
-		}
-	}
-	cfg.Apps = out
-	if err := a.store.Save(cfg); err != nil {
-		a.state.LastError = "保存配置失败: " + err.Error()
-	}
-	mode := a.state.Mode
-	a.mu.Unlock()
-	_ = a.ApplyState(mode)
-	return a.GetState()
-}
-
-// SetConfig 修改配置（端口/锁IP/killswitch 等）
-func (a *App) SetConfig(patch map[string]interface{}) ViewState {
-	a.mu.Lock()
-	cfg := a.cfg
-	// relayChanged tracks anything that changes the relay's upstream endpoint
-	// or the switches it publishes to the hook. The relay resolves its upstream
-	// once and caches it, so without this reset a new port would be saved and
-	// then ignored for the rest of the process lifetime.
-	relayChanged := false
-	if v, ok := patch["clash_port"].(float64); ok && v >= 1 && v <= 65535 && v == float64(int(v)) {
-		if int(v) != cfg.ClashPort {
-			cfg.ClashPort = int(v)
-			relayChanged = true
-		}
-	}
-	if v, ok := patch["node_port"].(float64); ok && v >= 0 && v <= 65535 && v == float64(int(v)) {
-		if int(v) != cfg.NodePort {
-			cfg.NodePort = int(v)
-			relayChanged = true
-		}
-	}
-	if v, ok := patch["locked_ip"].(string); ok {
-		cfg.LockedIP = v
-		if v == "" {
-			a.driftLatched = false
-		}
-	}
-	if v, ok := patch["locked_region"].(string); ok {
-		cfg.LockedRegion = v
-	}
-	if v, ok := patch["kill_switch"].(bool); ok {
-		cfg.KillSwitch = v
-	}
-	if v, ok := patch["block_udp"].(bool); ok {
-		if v != cfg.BlockUDP {
-			cfg.BlockUDP = v
-			relayChanged = true
-		}
-	}
-	if v, ok := patch["block_ipv6"].(bool); ok {
-		if v != cfg.BlockIPv6 {
-			cfg.BlockIPv6 = v
-			relayChanged = true
-		}
-	}
-	if v, ok := patch["silent_start"].(bool); ok {
-		if err := setAutoStart(v); err != nil {
-			a.state.LastError = err.Error()
-		} else {
-			cfg.SilentStart = v
-		}
-	}
-	if relayChanged {
-		// Drop the cached decision so the next startRelay resolves from the new
-		// configuration instead of reusing the old endpoint.
-		a.relayUpstream = 0
-	}
-	if err := a.store.Save(cfg); err != nil {
-		a.state.LastError = "保存配置失败: " + err.Error()
-	}
-	a.mu.Unlock()
-
-	if relayChanged {
-		// Restart under the same lock pair startRelay/stopRelay use, so a
-		// concurrent ApplyState cannot interleave and end up with two relays or
-		// a stopped one whose port is still published to the hook.
-		a.stopRelay()
-		if err := a.startRelay(); err != nil {
-			a.setError(err.Error())
-		}
-	}
-
-	a.refresh()
-	a.mu.Lock()
-	mode := a.state.Mode
-	a.mu.Unlock()
-	_ = a.ApplyState(mode)
-	return a.GetState()
-}
-
-// RelockIP 重锁当前出口 IP
-func (a *App) RelockIP() ViewState {
-	// Locking the IP must sample the same egress the managed applications use,
-	// otherwise the stored IP describes a different proxy path and every
-	// subsequent comparison reports a spurious drift.
-	egress, err := control.ProbeEgress(a.resolveUpstream())
-	if err != nil {
-		a.setError("重锁失败: " + err.Error())
-		return a.GetState()
-	}
-	a.mu.Lock()
-	a.driftLatched = false
-	a.cfg.LockedIP = egress.IP
-	a.cfg.LockedRegion = egress.Region
-	if err := a.store.Save(a.cfg); err != nil {
-		a.state.LastError = "保存配置失败: " + err.Error()
-	}
-	a.mu.Unlock()
-	a.refresh()
-	return a.GetState()
-}
-
-func setAutoStart(enabled bool) error {
-	if !enabled {
-		out, err := winexec.Command("schtasks.exe", "/Delete", "/TN", "ProcCage", "/F").CombinedOutput()
-		if err != nil {
-			return fmt.Errorf("关闭开机启动失败: %s", strings.TrimSpace(string(out)))
-		}
-		return nil
-	}
-	exe, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	out, err := winexec.Command("schtasks.exe", "/Create", "/TN", "ProcCage", "/SC", "ONLOGON", "/RL", "HIGHEST", "/TR", `"`+exe+`" --silent`, "/F").CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("设置开机启动失败: %s", strings.TrimSpace(string(out)))
-	}
-	return nil
-}
-
-// LaunchApp starts a configured application with the hook already loaded.
-//
-// Starting through ProcCage is the supported way in: a process that was already
-// running before ProcCage started has no hook installed and is protected only
-// by the firewall guard, which blocks it outright rather than proxying it.
-func (a *App) LaunchApp(name string) (ViewState, error) {
-	if a.launcher == nil {
-		return a.GetState(), fmt.Errorf("未找到 bin/hook64.dll，无法启动受管应用")
-	}
-	a.mu.Lock()
-	var target *config.App
-	for i := range a.cfg.Apps {
-		if a.cfg.Apps[i].Name == name && a.cfg.Apps[i].Enabled {
-			cp := a.cfg.Apps[i]
-			target = &cp
-			break
-		}
-	}
-	a.mu.Unlock()
-	if target == nil {
-		return a.GetState(), fmt.Errorf("应用不存在或未启用: %s", name)
-	}
-	if _, err := os.Stat(target.ExePath); err != nil {
-		return a.GetState(), fmt.Errorf("应用路径不可用: %w", err)
-	}
-
-	// The relay must be up first: the hook refuses to redirect until the shared
-	// block reports readiness, and a launch without it would fail closed anyway.
-	if err := a.startRelay(); err != nil {
-		return a.GetState(), err
-	}
-
-	proc, err := a.launcher.Start(target.ExePath, nil)
-	if err != nil {
-		a.setError(err.Error())
-		return a.GetState(), err
-	}
-
-	a.mu.Lock()
-	if old := a.managed[name]; old != nil {
-		old.Close()
-	}
-	a.managed[name] = proc
-	a.mu.Unlock()
-
-	go func() {
-		proc.Wait()
-		a.mu.Lock()
-		if a.managed[name] == proc {
-			delete(a.managed, name)
-		}
-		a.mu.Unlock()
-		a.notifyFrontend()
-	}()
-
-	return a.GetState(), nil
-}
-
-// StopApp terminates a managed application that ProcCage launched.
-func (a *App) StopApp(name string) ViewState {
-	a.mu.Lock()
-	proc := a.managed[name]
-	delete(a.managed, name)
-	a.mu.Unlock()
-	if proc != nil {
-		proc.Kill()
-	}
-	return a.GetState()
-}
-
-// RunningApps lists the applications ProcCage is currently hosting.
-func (a *App) RunningApps() []string {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	out := make([]string, 0, len(a.managed))
-	for name := range a.managed {
-		out = append(out, name)
-	}
-	return out
-}
-
-// OpenConfigDir 打开配置目录
-func (a *App) OpenConfigDir() {
-	_ = exec.Command("explorer.exe", a.cfgDir).Start()
-}
-
-// Quit stops the relay and removes guard rules. Managed applications keep
-// running but lose their proxy path immediately, which is the intended
-// fail-closed behaviour: they must not silently fall back to a direct
-// connection after ProcCage is gone.
-func (a *App) Quit() {
-	if !a.closing.CompareAndSwap(false, true) {
-		return
-	}
-	close(a.stopCh)
-	a.applyMu.Lock()
-	if a.relay != nil {
-		_ = a.relay.Stop()
-		a.relay = nil
-	}
-	_ = a.firewall.RemoveAll()
-	a.applyMu.Unlock()
-
-	a.mu.Lock()
-	for name, proc := range a.managed {
-		proc.Close()
-		delete(a.managed, name)
-	}
-	a.mu.Unlock()
-
-	if a.tray != nil {
-		a.tray.Stop()
-	}
-	runtime.Quit(a.ctx)
-}
-
-// ConfigPath 返回配置文件路径
-func (a *App) ConfigPath() string {
-	return a.store.Path()
+	cfg := &config.AppConfig{Apps: apps}
+	return a.appViewsLocked(cfg)
 }
