@@ -71,4 +71,6 @@ export function StopApp(arg1:string):Promise<main.ViewState>;
 
 export function StopDedicatedNode():Promise<void>;
 
+export function TestNodeDelay(arg1:string):Promise<number>;
+
 export function ToggleApp(arg1:string,arg2:boolean):Promise<main.ViewState>;

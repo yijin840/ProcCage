@@ -138,6 +138,10 @@ export function StopDedicatedNode() {
   return window['go']['main']['App']['StopDedicatedNode']();
 }
 
+export function TestNodeDelay(arg1) {
+  return window['go']['main']['App']['TestNodeDelay'](arg1);
+}
+
 export function ToggleApp(arg1, arg2) {
   return window['go']['main']['App']['ToggleApp'](arg1, arg2);
 }
