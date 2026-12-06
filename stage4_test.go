@@ -127,23 +127,23 @@ func TestHostedAppIsBlockedNotIsolatedDuringConflict(t *testing.T) {
 	}
 }
 
-// The recovery scripts must exist in the source tree, because that is the copy
-// under version control. build/bin is a build output directory: wails build
-// clears it and .gitignore excludes it, so a script living only there is lost on
-// the next clean build (and was, before this check was written).
-func TestRecoveryScriptsAreVersionControlled(t *testing.T) {
+// Release build scripts and third-party license texts must remain under version
+// control so every clean checkout can produce a compliant release package.
+func TestReleaseScriptsAndLicensesAreVersionControlled(t *testing.T) {
 	root, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"recover-proccage.ps1", "recover-proccage.cmd"} {
-		src := filepath.Join(root, "scripts", name)
-		if _, err := os.Stat(src); err != nil {
-			t.Fatalf("missing recovery script source %s: %v", name, err)
-		}
+	required := []string{
+		filepath.Join("scripts", "build-release.ps1"),
+		filepath.Join("native", "proxybridge", "build.ps1"),
+		"LICENSE",
+		filepath.Join("native", "proxybridge", "licenses", "LICENSE-ProxyBridge.txt"),
+		filepath.Join("native", "proxybridge", "licenses", "LICENSE-WinDivert.txt"),
 	}
-	// The staging step is what places them next to the executable.
-	if _, err := os.Stat(filepath.Join(root, "scripts", "stage-recovery.ps1")); err != nil {
-		t.Fatalf("missing staging script: %v", err)
+	for _, rel := range required {
+		if _, err := os.Stat(filepath.Join(root, rel)); err != nil {
+			t.Fatalf("missing version-controlled release asset %s: %v", rel, err)
+		}
 	}
 }

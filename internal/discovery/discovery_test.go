@@ -25,3 +25,27 @@ func TestPackageFamilyIgnoresVersion(t *testing.T) {
 		t.Fatal("non-MSIX path matched")
 	}
 }
+
+func TestIsExcludedGenericApp(t *testing.T) {
+	excluded := []string{
+		`C:\Windows\explorer.exe`,
+		`C:\Windows\System32\Taskmgr.exe`,
+		`D:\workspace\projects\ProcCage\build\bin\ProcCage.exe`,
+		`C:\Program Files\Clash Verge\clash-verge.exe`,
+		`C:\Program Files\nodejs\node.exe`,
+	}
+	for _, p := range excluded {
+		if !isExcludedGenericApp(p) {
+			t.Errorf("expected %q to be excluded from generic discovery", p)
+		}
+	}
+	allowed := []string{
+		`C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`,
+		`C:\Users\demo\AppData\Local\Programs\Microsoft VS Code\Code.exe`,
+	}
+	for _, p := range allowed {
+		if isExcludedGenericApp(p) {
+			t.Errorf("expected %q to be allowed in generic discovery", p)
+		}
+	}
+}

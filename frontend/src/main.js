@@ -167,7 +167,7 @@ function renderMain() {
 
       ${state.migrationNote ? `<div class="note-bar">${esc(state.migrationNote)}</div>` : ''}
       ${state.lastError ? `<div class="err-bar">${esc(state.lastError)}</div>` : ''}
-      <div class="footer-note">添加即生效，移除即恢复，退出自动解除管控</div>
+      <div class="footer-note">${ready ? '添加即生效，移除即恢复，退出自动解除管控' : '连接通道后生效，移除即恢复，退出自动解除管控'}</div>
       ${notice ? `<div class="toast">${esc(notice)}</div>` : ''}
     </div>`;
 }

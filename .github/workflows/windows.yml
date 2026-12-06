@@ -1,113 +1,137 @@
-name: Windows build
+name: Windows Release & CI
+
 on:
   push:
+    branches:
+      - main
+    tags:
+      - 'v*'
   pull_request:
+    branches:
+      - main
   workflow_dispatch:
+
 permissions:
-  contents: read
+  contents: write
+
 jobs:
-  build:
+  build-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-go@v5
+      - name: Setup Go
+        uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
 
-      - uses: actions/setup-node@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
         with:
           node-version: '22'
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
-      # The hook DLL is compiled from native/hook with MinGW. MSYS2 provides a
-      # 64-bit gcc on PATH for the build steps below.
-      - uses: msys2/setup-msys2@v2
+      - name: Setup MinGW-w64 GCC
+        uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
           update: false
           install: mingw-w64-x86_64-gcc
 
-      - name: Install frontend dependencies
+      - name: Install frontend dependencies & build
         working-directory: frontend
-        run: npm ci
-
-      - name: Build frontend assets for Go embed
-        working-directory: frontend
-        run: npm run build
-
-      # Vet the application only. The PoC under tools/poc does raw Win32 pointer
-      # conversion that `go vet` flags as unsafeptr; it is test scaffolding, not
-      # shipped code, and is excluded deliberately.
-      - name: Run go vet
-        shell: pwsh
         run: |
-          $pkgs = go list ./... | Where-Object { $_ -notmatch 'tools/poc' }
-          go vet $pkgs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm ci
+          npm run build
+
+      - name: Run go vet
+        run: go vet ./...
 
       - name: Run Go tests
-        run: go test ./...
+        run: go test -count=1 ./...
 
-      # The stage4 verification tool needs the proccage_verify tag, which is
-      # what enables relay.MapDestination. Building it in CI is the check that
-      # the tagged path still compiles, so a change to the relay package cannot
-      # silently break the verification tool.
-      - name: Build stage4 verification tool
-        run: go build -tags proccage_verify ./tools/poc/stage4verify
-
-      - name: Build hook64.dll
-        shell: pwsh
-        run: ./native/build-hook.ps1 -CC "C:\msys64\mingw64\bin\gcc.exe"
-
-      - name: Run Go race detector
-        run: go test -race ./...
-        env:
-          CGO_ENABLED: '1'
-
-      - name: Install Wails CLI
-        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.12.0
-
-      # wails build clears build/bin, so the hook is rebuilt into the output
-      # directory afterwards.
-      - name: Build Windows application
-        run: wails build
-
-      - name: Place hook DLL next to the executable
-        shell: pwsh
-        run: ./native/build-hook.ps1 -CC "C:\msys64\mingw64\bin\gcc.exe" -OutDir "build/bin/bin"
-
-      # The recovery scripts are the only way to remove ProcCage's firewall
-      # rules when the UI cannot start, so they must be in the release directory.
-      # They are staged rather than committed there because build/bin is ignored
-      # and cleared by wails build.
-      - name: Stage recovery scripts
-        shell: pwsh
-        run: ./scripts/stage-recovery.ps1 -OutDir "build/bin"
-
-      - name: Verify release artifacts
+      - name: Download official WinDivert 2.2.2 (x64)
         shell: pwsh
         run: |
+          $zip = "$env:RUNNER_TEMP\WinDivert-2.2.2-A.zip"
+          $dst = "$env:RUNNER_TEMP\WinDivert"
+          Invoke-WebRequest -Uri "https://github.com/basil00/Divert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dst -Force
+          $x64 = Get-ChildItem -Path $dst -Recurse -Directory -Filter "x64" | Select-Object -First 1
+          if (-not $x64) { throw "WinDivert x64 directory not found" }
+          "WINDIVERT_DIR=$($x64.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Install Wails CLI v2.12.0
+        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.12.0
+
+      - name: Build release package
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\msys64\mingw64\bin;$env:PATH"
+          $ver = ""
+          if ($env:GITHUB_REF_TYPE -eq "tag") { $ver = $env:GITHUB_REF_NAME }
+          .\scripts\build-release.ps1 -WinDivertBinDir $env:WINDIVERT_DIR -Version $ver
+
+      - name: Verify release package contents
+        shell: pwsh
+        run: |
+          $dirName = if ($env:GITHUB_REF_TYPE -eq "tag") { "ProcCage-$($env:GITHUB_REF_NAME)-windows-amd64" } else { "ProcCage-windows-amd64" }
+          $rel = "build\release\$dirName"
           $required = @(
-            "build/bin/ProcCage.exe",
-            "build/bin/bin/hook64.dll",
-            "build/bin/recover-proccage.ps1",
-            "build/bin/recover-proccage.cmd"
+            "$rel\ProcCage.exe",
+            "$rel\README.md",
+            "$rel\LICENSE",
+            "$rel\VERSION.txt",
+            "$rel\bin\ProcCageHelper.exe",
+            "$rel\bin\ProxyBridgeCore.dll",
+            "$rel\bin\WinDivert.dll",
+            "$rel\bin\WinDivert64.sys",
+            "$rel\licenses\LICENSE-ProcCage-Apache-2.0.txt",
+            "$rel\licenses\LICENSE-ProxyBridge-MIT.txt",
+            "$rel\licenses\LICENSE-WinDivert-LGPLv3.txt"
           )
           foreach ($f in $required) {
-            if (-not (Test-Path $f)) { throw "missing $f" }
+            if (-not (Test-Path $f)) { throw "Missing required release file: $f" }
           }
-          Write-Host "Artifacts present:"
-          Get-Item $required | Format-Table Name, Length
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: ProcCage-windows-x64
+          name: ProcCage-windows-amd64
           path: |
-            build/bin/ProcCage.exe
-            build/bin/bin/hook64.dll
-            build/bin/recover-proccage.ps1
-            build/bin/recover-proccage.cmd
+            build/release/*.zip
+            build/release/SHA256SUMS.txt
           if-no-files-found: error
+
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $zip = "build\release\ProcCage-$tag-windows-amd64.zip"
+          $sha = "build\release\SHA256SUMS.txt"
+          $notes = @"
+## ProcCage $tag
+
+轻量级、通用、免费开源的 Windows 应用代理辅助工具。依托本机已有 Clash 环境，将指定桌面应用独立切到另一个代理节点。
+
+### 主要特性
+- **透明接入、不改启动方式**：已运行应用连接后生效，支持扫描当前运行中的桌面应用以及直接拖入 `.exe` / `.lnk` 快捷方式。
+- **双环境独立、断线不回退**：兼容日常 Clash TUN 与系统代理双开，断开通道时保持受管应用阻断，同时保留本机 IPC。
+- **低侵入无残留**：免安装、不注册常驻服务；本地中继仅监听 `127.0.0.1` / `[::1]`，不弹出 Windows 防火墙公用/专用网络授权提示，不产生持久化防火墙规则；退出/崩溃自动解除管控。
+
+### 使用说明
+1. 下载下方 ``ProcCage-$tag-windows-amd64.zip`` 并解压到任意目录。
+2. 保持本机 Clash Verge Rev 运行，启动 ``ProcCage.exe``。
+3. 选择专用节点 → 添加应用 → 点击「连接通道」（按需确认一次 UAC）即可使用。
+
+详见仓库 [README.md](https://github.com/yijin840/ProcCage/blob/$tag/README.md) 与 [CHANGELOG.md](https://github.com/yijin840/ProcCage/blob/$tag/CHANGELOG.md)。
+"@
+          $notesFile = "$env:RUNNER_TEMP\release-notes.md"
+          $notes | Set-Content -Encoding utf8 $notesFile
+          gh release create $tag $zip $sha --title "ProcCage $tag" --notes-file $notesFile

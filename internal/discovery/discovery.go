@@ -51,13 +51,18 @@ func Running() []config.App {
 		}
 		for _, rel := range []string{filepath.Join("Programs", "Antigravity", "Antigravity.exe"), filepath.Join("Antigravity", "Antigravity.exe")} {
 			path := filepath.Join(root, rel)
-			if info, err := os.Stat(path); err == nil && !info.IsDir() && !seen[strings.ToLower("|"+path)] {
+			if info, err := os.Stat(path); err == nil && !info.IsDir() {
 				app, _ := Classify(path)
-				seen[strings.ToLower("|"+path)] = true
-				out = append(out, app)
+				key := dedupKey(app)
+				if !seen[key] {
+					seen[key] = true
+					out = append(out, app)
+				}
 			}
 		}
 	}
+	// Discover any currently running user desktop applications with visible windows.
+	out = append(out, discoverRunningDesktopApps(seen)...)
 	return out
 }
 func Classify(path string) (config.App, bool) {

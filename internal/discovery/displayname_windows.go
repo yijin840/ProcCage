@@ -81,7 +81,7 @@ func queryVerTranslation(buf []byte) string {
 	if err != nil {
 		return ""
 	}
-	var ptr uintptr
+	var ptr unsafe.Pointer
 	var length uint32
 	ok, _, _ := procVerQueryValueW.Call(
 		uintptr(unsafe.Pointer(&buf[0])),
@@ -89,10 +89,10 @@ func queryVerTranslation(buf []byte) string {
 		uintptr(unsafe.Pointer(&ptr)),
 		uintptr(unsafe.Pointer(&length)),
 	)
-	if ok == 0 || ptr == 0 || length < 4 {
+	if ok == 0 || ptr == nil || length < 4 {
 		return ""
 	}
-	pair := (*[2]uint16)(unsafe.Pointer(ptr))
+	pair := (*[2]uint16)(ptr)
 	return fmt.Sprintf("%04x%04x", pair[0], pair[1])
 }
 
@@ -101,7 +101,7 @@ func queryVerString(buf []byte, query string) string {
 	if err != nil {
 		return ""
 	}
-	var ptr uintptr
+	var ptr unsafe.Pointer
 	var length uint32
 	ok, _, _ := procVerQueryValueW.Call(
 		uintptr(unsafe.Pointer(&buf[0])),
@@ -109,10 +109,10 @@ func queryVerString(buf []byte, query string) string {
 		uintptr(unsafe.Pointer(&ptr)),
 		uintptr(unsafe.Pointer(&length)),
 	)
-	if ok == 0 || ptr == 0 || length == 0 {
+	if ok == 0 || ptr == nil || length == 0 {
 		return ""
 	}
-	u16 := unsafe.Slice((*uint16)(unsafe.Pointer(ptr)), length)
+	u16 := unsafe.Slice((*uint16)(ptr), length)
 	return windows.UTF16ToString(u16)
 }
 
