@@ -113,26 +113,6 @@ export namespace main {
 	        this.verifyError = source["verifyError"];
 	    }
 	}
-	export class ResidualReport {
-	    ruleCount: number;
-	    taskFound: boolean;
-	    managed: string[];
-	    livePaths: string[];
-	    blocked: string;
-	
-	    static createFrom(source: any = {}) {
-	        return new ResidualReport(source);
-	    }
-	
-	    constructor(source: any = {}) {
-	        if ('string' === typeof source) source = JSON.parse(source);
-	        this.ruleCount = source["ruleCount"];
-	        this.taskFound = source["taskFound"];
-	        this.managed = source["managed"];
-	        this.livePaths = source["livePaths"];
-	        this.blocked = source["blocked"];
-	    }
-	}
 	export class ViewState {
 	    channelStopped: boolean;
 	    activeNode: string;
@@ -236,6 +216,61 @@ export namespace main {
 		    }
 		    return a;
 		}
+	}
+	export class DropResult {
+	    state: ViewState;
+	    added: number;
+	    message: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new DropResult(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.state = this.convertValues(source["state"], ViewState);
+	        this.added = source["added"];
+	        this.message = source["message"];
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+	
+	export class ResidualReport {
+	    ruleCount: number;
+	    taskFound: boolean;
+	    managed: string[];
+	    livePaths: string[];
+	    blocked: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new ResidualReport(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.ruleCount = source["ruleCount"];
+	        this.taskFound = source["taskFound"];
+	        this.managed = source["managed"];
+	        this.livePaths = source["livePaths"];
+	        this.blocked = source["blocked"];
+	    }
 	}
 
 }

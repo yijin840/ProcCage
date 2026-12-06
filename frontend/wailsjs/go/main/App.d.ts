@@ -7,6 +7,8 @@ export function AddApp(arg1:string,arg2:string,arg3:boolean):Promise<main.ViewSt
 
 export function AddAppFromPath(arg1:string):Promise<main.ViewState>;
 
+export function AddDroppedPaths(arg1:Array<string>):Promise<main.DropResult>;
+
 export function ApplyNode():Promise<main.ViewState>;
 
 export function AvailableDedicatedNodes():Promise<Array<mihomo.Node>>;

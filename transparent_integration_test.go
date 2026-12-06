@@ -124,23 +124,46 @@ func newTransparentTestApp(t *testing.T) (*App, *fakeTransparent, string) {
 func TestTransparentAddToggleRemoveAndShutdownLifecycle(t *testing.T) {
 	a, fp, fakeExe := newTransparentTestApp(t)
 
-	// 1. AddApp immediately triggers on-demand elevation and installs full-path rule.
+	// 1. Adding an app before connecting the dedicated channel does not trigger
+	// premature UAC and does not pollute LastError.
 	st := a.AddApp("", fakeExe, true)
 	if st.LastError != "" {
-		t.Fatalf("AddApp unexpected error: %s", st.LastError)
+		t.Fatalf("AddApp before connect unexpected error: %s", st.LastError)
+	}
+	if fp.elevated {
+		t.Fatal("AddApp before channel connect must not trigger premature UAC")
+	}
+	if len(st.Apps) != 1 || st.Apps[0].StateText != "待连接生效" {
+		t.Fatalf("expected 待连接生效 before connect, got %+v", st.Apps)
+	}
+
+	// 2. Removing an app while un-elevated must not leak ErrNotElevated into LastError.
+	st, err := a.RemoveApp("SampleApp")
+	if err != nil || st.LastError != "" {
+		t.Fatalf("RemoveApp while un-elevated err=%v lastError=%q", err, st.LastError)
+	}
+
+	// 3. Once the dedicated channel is connected, AddApp immediately triggers on-demand
+	// elevation and installs the full-path rule.
+	a.mu.Lock()
+	a.state.ChannelReady = true
+	a.mu.Unlock()
+	st = a.AddApp("", fakeExe, true)
+	if st.LastError != "" {
+		t.Fatalf("AddApp while connected unexpected error: %s", st.LastError)
 	}
 	if !fp.elevated || len(fp.lastSpec.Paths) != 1 || !strings.EqualFold(fp.lastSpec.Paths[0], fakeExe) {
 		t.Fatalf("expected rule for %s, got elevated=%v spec=%+v", fakeExe, fp.elevated, fp.lastSpec)
 	}
-	// Without an active dedicated channel, mode must be fail-closed (block) and UI must show blocked.
+	// Without a live dedicated core process, refresh keeps fail-closed ModeBlock.
 	if fp.lastSpec.Mode != transparent.ModeBlock {
-		t.Fatalf("expected fail-closed ModeBlock without channel, got %s", fp.lastSpec.Mode)
+		t.Fatalf("expected fail-closed ModeBlock without core, got %s", fp.lastSpec.Mode)
 	}
 	if len(st.Apps) != 1 || st.Apps[0].State != AppBlocked {
 		t.Fatalf("expected AppBlocked while channel unavailable, got %+v", st.Apps)
 	}
 
-	// 2. ToggleApp(false) immediately revokes the rule.
+	// 4. ToggleApp(false) immediately revokes the rule.
 	st = a.ToggleApp("SampleApp", false)
 	if len(fp.lastSpec.Paths) != 0 {
 		t.Fatalf("expected empty rule paths after disable, got %+v", fp.lastSpec.Paths)
@@ -149,14 +172,14 @@ func TestTransparentAddToggleRemoveAndShutdownLifecycle(t *testing.T) {
 		t.Fatalf("expected AppStopped after disable, got %+v", st.Apps)
 	}
 
-	// 3. ToggleApp(true) re-enables immediately.
+	// 5. ToggleApp(true) re-enables immediately.
 	st = a.ToggleApp("SampleApp", true)
 	if len(fp.lastSpec.Paths) != 1 {
 		t.Fatalf("expected 1 rule path after re-enable, got %+v", fp.lastSpec.Paths)
 	}
 
-	// 4. RemoveApp revokes rule immediately without killing anything.
-	st, err := a.RemoveApp("SampleApp")
+	// 6. RemoveApp revokes rule immediately without killing anything.
+	st, err = a.RemoveApp("SampleApp")
 	if err != nil {
 		t.Fatalf("RemoveApp err: %v", err)
 	}
@@ -164,7 +187,7 @@ func TestTransparentAddToggleRemoveAndShutdownLifecycle(t *testing.T) {
 		t.Fatalf("expected empty apps and empty rules after remove, got apps=%d rules=%v", len(st.Apps), fp.lastSpec.Paths)
 	}
 
-	// 5. Shutdown cleanly closes the transparent proxy manager.
+	// 7. Shutdown cleanly closes the transparent proxy manager.
 	if err := a.Quit(); err != nil {
 		t.Fatalf("Quit err: %v", err)
 	}
@@ -176,8 +199,14 @@ func TestTransparentAddToggleRemoveAndShutdownLifecycle(t *testing.T) {
 func TestTransparentDeniedUACReportsUnmanagedHonesty(t *testing.T) {
 	a, fp, fakeExe := newTransparentTestApp(t)
 	fp.denyUAC = true
+	a.mu.Lock()
+	a.state.ChannelReady = true
+	a.mu.Unlock()
 
 	st := a.AddApp("", fakeExe, true)
+	if st.LastError != "" {
+		t.Fatalf("AddApp should not leave a blocking error bar when UAC is denied: %q", st.LastError)
+	}
 	if st.ProxyActive {
 		t.Fatal("ProxyActive must be false when UAC was denied")
 	}
@@ -188,8 +217,21 @@ func TestTransparentDeniedUACReportsUnmanagedHonesty(t *testing.T) {
 		t.Fatalf("app must be reported as AppUnmanaged when UAC denied, got %+v", st.Apps)
 	}
 
+	// Toggling an app ON when channel is connected and UAC is denied must revert Enabled to false.
+	st = a.ToggleApp("SampleApp", false)
+	a.mu.Lock()
+	a.state.ChannelReady = true
+	a.mu.Unlock()
+	st = a.ToggleApp("SampleApp", true)
+	if len(st.Apps) != 1 || st.Apps[0].Enabled {
+		t.Fatalf("expected switch to revert to disabled when UAC denied, got %+v", st.Apps)
+	}
+
 	// Once user approves UAC via EnableTransparentProxy, state transitions to active.
 	fp.denyUAC = false
+	a.mu.Lock()
+	a.cfg.Apps[0].Enabled = true
+	a.mu.Unlock()
 	st, err := a.EnableTransparentProxy()
 	if err != nil {
 		t.Fatalf("EnableTransparentProxy failed: %v", err)

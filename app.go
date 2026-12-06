@@ -358,7 +358,6 @@ func (a *App) startup(ctx context.Context) {
 		}
 	}
 	a.winVisible.Store(true)
-	runtime.OnFileDrop(ctx, a.handleFileDrop)
 	// The tray's 退出 goes through the same guarded path as the button. A refused
 	// quit brings the window forward and reports why, instead of appearing to do
 	// nothing.

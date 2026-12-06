@@ -2,11 +2,11 @@ import './style.css';
 import mark from './assets/mark.svg';
 import {
   GetState, RefreshEgress, GetNodeGroup, SelectNode, ApplyNode, AddApp,
-  RemoveApp, SetConfig, OpenLogDir, Quit, ToggleApp, ConnectChannel,
-  DisconnectChannel, TestNodeDelay, DiscoveredApps, PickExe, ClearError,
-  EnableTransparentProxy
+  AddDroppedPaths, RemoveApp, SetConfig, OpenLogDir, Quit, ToggleApp,
+  ConnectChannel, DisconnectChannel, TestNodeDelay, DiscoveredApps, PickExe,
+  ClearError, EnableTransparentProxy
 } from '../wailsjs/go/main/App';
-import { EventsOn, WindowHide } from '../wailsjs/runtime/runtime';
+import { EventsOn, OnFileDrop, WindowHide } from '../wailsjs/runtime/runtime';
 
 const app = document.getElementById('app');
 
@@ -23,6 +23,7 @@ let nodeDelays = new Map();
 let testingNode = '';
 let appSearch = '';
 let selectedApps = new Set();
+let pendingRemove = '';
 let notice = '';
 let noticeTimer;
 
@@ -65,6 +66,7 @@ function render() {
   if (overlay === 'nodes') renderNodeSheet();
   else if (overlay === 'egress') renderEgressSheet();
   else if (overlay === 'connect') renderConnectSheet();
+  else if (overlay === 'confirm-remove') renderConfirmRemoveSheet();
   bindEvents();
   const list = document.querySelector('.node-scroll');
   if (list) {
@@ -82,43 +84,42 @@ function renderMain() {
   const hasEnabled = apps.some(a => a.enabled);
 
   const rows = apps.map(a => {
-    const toggleDisabled = busy === `toggle:${a.name}` || busy === 'auth';
-    const stateText = a.stateText || (a.enabled ? (state.proxyActive ? (ready ? '代理生效中' : '已阻断 · 通道不可用') : '未受管') : '未启用');
+    const toggleDisabled = busy === `toggle:${a.name}` || busy === 'auth' || busy === 'channel';
+    const switchTone = !a.enabled ? '' : (state.proxyActive ? (ready ? 'active' : 'blocked') : 'pending');
+    const stateClass = !a.enabled ? 'stopped' : (state.proxyActive ? (ready ? 'isolated' : 'blocked') : (ready ? 'unmanaged' : 'stopped'));
+    const stateText = a.stateText || (!a.enabled ? '未启用' : (state.proxyActive ? (ready ? '代理生效中' : (state.channelStopped ? '已阻断 · 通道已断开' : '已阻断 · 通道不可用')) : (ready ? '需管理员权限' : '待连接生效')));
     return `<div class="app-row">
       <div class="app-icon">${iconTile(a)}</div>
       <div class="app-main">
         <div class="app-name" title="${esc(a.exePath)}">${esc(a.name)}</div>
-        <div class="app-state ${esc(a.state || 'stopped')}">${esc(stateText)}</div>
+        <div class="app-state ${esc(stateClass)}">${esc(stateText)}</div>
       </div>
-      <label class="row-switch" title="${a.enabled ? '停用透明代理' : '启用透明代理'}">
+      <label class="row-switch ${switchTone}" title="${a.enabled ? '停用代理' : '启用代理'}">
         <input type="checkbox" data-toggle-app="${esc(a.name)}" ${a.enabled ? 'checked' : ''} ${toggleDisabled ? 'disabled' : ''}/>
       </label>
       <button class="row-remove" data-remove-app="${esc(a.name)}" title="移除应用" aria-label="移除">×</button>
     </div>`;
   }).join('');
 
-  const authBanner = hasEnabled && !state.proxyActive
-    ? `<div class="status-card warn auth-card">
-         <div class="auth-row">
-           <div class="status-line"><span class="status-dot"></span><span class="status-text">${state.proxyNeedsAuth ? '透明代理尚未授权' : '透明代理未运行'}</span></div>
-           <button class="btn small primary" data-act="enable-proxy" ${busy === 'auth' ? 'disabled' : ''}>${busy === 'auth' ? '授权中…' : '启用透明代理'}</button>
-         </div>
-         <div class="status-sub">${esc(state.proxyError || '已启用应用当前未受管；点击启用并确认一次管理员授权即可生效。')}</div>
+  const topBanner = !state.clashConnected
+    ? `<div class="status-card bad">
+         <div class="status-line"><span class="status-dot"></span><span class="status-text">${esc(state.guardText || 'Clash 未运行或连接不可用')}</span></div>
        </div>`
-    : '';
+    : (state.nodeSelected && ready && hasEnabled && !state.proxyActive
+      ? `<div class="status-card warn auth-card">
+           <div class="auth-row">
+             <div class="status-line"><span class="status-dot"></span><span class="status-text">需要管理员权限</span></div>
+             <button class="btn small primary" data-act="enable-proxy" ${busy === 'auth' ? 'disabled' : ''}>${busy === 'auth' ? '授权中…' : '立即授权'}</button>
+           </div>
+           <div class="status-sub">确认一次管理员授权即可让已启用应用走专用通道。</div>
+         </div>`
+      : '');
 
-  const showGuardBanner = !authBanner && g !== 'active' && !state.channelStopped && !(state.clashConnected && !state.nodeSelected);
-  const guardBanner = showGuardBanner
-    ? `<div class="status-card ${guardClass(g)}">
-         <div class="status-line"><span class="status-dot"></span><span class="status-text">${esc(state.guardText || '专用通道不可用')}</span></div>
-         ${state.channelDetail ? `<div class="status-sub">${esc(state.channelDetail)}</div>` : ''}
-       </div>`
-    : '';
-
+  const channelStatus = !state.nodeSelected ? '' : (ready ? '已连接' : state.channelStopped ? '已断开' : '未连接');
   const channelCard = `<div class="channel-card">
     <div class="ch-head">
       <span class="ch-title">专用通道</span>
-      <span class="ch-port">${state.nodeSelected ? (ready ? '已连接' : state.channelStopped ? '已断开' : '不可用') : ''}</span>
+      <span class="ch-port">${channelStatus}</span>
       <button class="link-btn" data-act="open-nodes">${state.nodeSelected ? '切换节点' : '选择节点'}</button>
     </div>
     <div class="ch-node">
@@ -133,7 +134,7 @@ function renderMain() {
         <span class="ch-region">${esc(regionName(state.egress.region))}</span>
         <button class="icon-btn" data-act="refresh-egress" title="刷新出口" ${ready ? '' : 'disabled'}>↻</button>
       </div>
-      <div class="ch-meta">${state.nodeSelected ? esc(egressLine(state.egress)) : ''}</div>
+      ${state.nodeSelected && egressLine(state.egress) ? `<div class="ch-meta">${esc(egressLine(state.egress))}</div>` : ''}
       ${state.egress.changed && state.egress.status === 'success' ? '<div class="ch-meta egress-changed">出口已变化</div>' : ''}
       ${state.egress.checkedAt ? `<div class="ch-meta">${esc(state.egress.source)} · ${esc(state.egress.checkedAt)}</div>` : ''}
     </div>
@@ -151,8 +152,7 @@ function renderMain() {
         </div>
       </div>
 
-      ${authBanner}
-      ${guardBanner}
+      ${topBanner}
       ${channelCard}
 
       <div class="list-card drop-zone">
@@ -191,7 +191,7 @@ function egressLine(e) {
   if (e.org) parts.push(e.org);
   if (e.asn) parts.push(e.asn);
   if (e.netType) parts.push(e.netType);
-  if (!parts.length) return e.error || (e.checkedAt ? `${e.source} · ${e.checkedAt}` : '');
+  if (!parts.length) return e.error || '';
   return parts.join(' · ');
 }
 
@@ -280,6 +280,19 @@ function renderConnectSheet() {
   </div></div>`);
 }
 
+function renderConfirmRemoveSheet() {
+  const name = pendingRemove;
+  app.insertAdjacentHTML('beforeend', `<div class="sheet-mask"><div class="sheet confirm-sheet">
+    <div class="sheet-head"><span>移除应用</span><button class="window-close" data-act="close-overlay">×</button></div>
+    <div class="sheet-body">确定移除「${esc(name)}」吗？</div>
+    <div class="sheet-note">移除将立即解除代理管控，不会关闭或卸载该应用。</div>
+    <div class="sheet-actions">
+      <button class="btn" data-act="close-overlay">取消</button>
+      <button class="btn danger" data-act="confirm-remove">移除</button>
+    </div>
+  </div></div>`);
+}
+
 // ---- add ----
 
 function appKey(a) { return (a.packageFamily || a.exePath || '').toLowerCase(); }
@@ -353,8 +366,14 @@ function bindEvents() {
           if (busy) break;
           busy = 'channel'; render();
           try {
-            state = state.channelReady ? await DisconnectChannel() : await ConnectChannel();
-            toast(state.channelReady ? '专用通道已连接' : '专用通道已断开');
+            const wasReady = !!state.channelReady;
+            state = wasReady ? await DisconnectChannel() : await ConnectChannel();
+            if (state.channelReady) {
+              const needsAuth = (state.apps || []).some(a => a.enabled) && !state.proxyActive;
+              toast(needsAuth ? '通道已连接，需管理员权限以接管应用' : '专用通道已连接');
+            } else {
+              toast('专用通道已断开');
+            }
           } catch (e) {
             state = await GetState();
             state.lastError = String(e && e.message ? e.message : e);
@@ -363,7 +382,8 @@ function bindEvents() {
         case 'open-nodes': nodeSearch = ''; nodeScroll = null; overlay = 'nodes'; state = await GetNodeGroup(); render(); break;
         case 'open-egress': overlay = 'egress'; render(); break;
         case 'open-connect': overlay = 'connect'; render(); break;
-        case 'close-overlay': overlay = ''; render(); break;
+        case 'close-overlay': overlay = ''; pendingRemove = ''; render(); break;
+        case 'confirm-remove': await doConfirmRemove(); break;
         case 'apply-node': await doApplyNode(); break;
         case 'pick': await doPick(); break;
         case 'confirm-add': await doAdd(); break;
@@ -401,17 +421,11 @@ function bindEvents() {
   });
 
   app.querySelectorAll('[data-remove-app]').forEach(el => {
-    el.addEventListener('click', async ev => {
+    el.addEventListener('click', ev => {
       ev.stopPropagation();
-      const name = el.dataset.removeApp;
-      if (!window.confirm(`确定移除「${name}」吗？\n\n移除将立即解除代理管控，不会关闭或卸载该应用。`)) return;
-      try {
-        state = await RemoveApp(name);
-        if (!state.lastError) toast(`已移除「${name}」`);
-      } catch (e) {
-        state = await GetState();
-        state.lastError = String(e && e.message ? e.message : e);
-      }
+      pendingRemove = el.dataset.removeApp || '';
+      if (!pendingRemove) return;
+      overlay = 'confirm-remove';
       render();
     });
   });
@@ -458,12 +472,27 @@ function bindEvents() {
   if (sm) sm.addEventListener('change', () => { document.getElementById('manualClash').hidden = sm.value !== 'manual'; });
 }
 
+async function doConfirmRemove() {
+  const name = pendingRemove;
+  overlay = '';
+  pendingRemove = '';
+  if (!name) { render(); return; }
+  try {
+    state = await RemoveApp(name);
+    if (!state.lastError) toast(`已移除「${name}」`);
+  } catch (e) {
+    state = await GetState();
+    state.lastError = String(e && e.message ? e.message : e);
+  }
+  render();
+}
+
 async function doEnableProxy() {
   if (busy) return;
   busy = 'auth'; render();
   try {
     state = await EnableTransparentProxy();
-    if (state.proxyActive) toast('透明代理已启用');
+    if (state.proxyActive) toast('已授权生效');
   } catch (e) {
     state = await GetState();
     state.lastError = String(e && e.message ? e.message : e);
@@ -568,11 +597,31 @@ async function init() {
     render();
   });
   EventsOn('navigate', v => { view = v; render(); });
-  EventsOn('drop-result', msg => {
-    if (msg) toast(msg);
-    if (view === 'add') view = 'main';
-    render();
-  });
+  if (window.runtime && typeof window.runtime.ResolveFilePaths === 'function') {
+    const origResolve = window.runtime.ResolveFilePaths;
+    window.runtime.ResolveFilePaths = (x, y, files) => {
+      const clean = Array.from(files || []).filter(Boolean);
+      if (!clean.length) return;
+      return origResolve(Math.round(Number(x) || 0), Math.round(Number(y) || 0), clean);
+    };
+  }
+  OnFileDrop(async (_x, _y, rawPaths) => {
+    const paths = (rawPaths || []).map(p => String(p || '').trim()).filter(Boolean);
+    if (!paths.length) return;
+    if (overlay || (view !== 'main' && view !== 'add')) return;
+    if (busy) return;
+    busy = 'drop'; render();
+    try {
+      const res = await AddDroppedPaths(paths);
+      if (res && res.state) state = res.state;
+      if (res && res.added > 0 && view === 'add') view = 'main';
+      if (res && res.message) toast(res.message);
+    } catch (e) {
+      state = await GetState();
+      state.lastError = String(e && e.message ? e.message : e);
+    }
+    busy = ''; render();
+  }, true);
   render();
 }
 

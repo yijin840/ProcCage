@@ -30,9 +30,9 @@ func main() {
 		// footer), so there is no large blank area to compensate for and no
 		// nested scrollbar.
 		Width:     360,
-		Height:    380,
+		Height:    460,
 		MinWidth:  340,
-		MinHeight: 360,
+		MinHeight: 400,
 		Frameless: true,
 		// AlwaysOnTop was removed: a security tool that floats above every
 		// window is intrusive during normal work, and the tray already gives a
@@ -50,7 +50,7 @@ func main() {
 		},
 		DragAndDrop: &options.DragAndDrop{
 			EnableFileDrop:     true,
-			DisableWebViewDrop: true,
+			DisableWebViewDrop: false,
 			CSSDropProperty:    "--wails-drop-target",
 			CSSDropValue:       "drop",
 		},

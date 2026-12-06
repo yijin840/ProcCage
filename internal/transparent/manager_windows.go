@@ -22,9 +22,9 @@ import (
 )
 
 var (
-	ErrUACDenied       = errors.New("用户取消了管理员授权，透明代理未启用")
-	ErrHelperMissing   = errors.New("缺少透明代理组件（ProcCageHelper.exe / ProxyBridgeCore.dll / WinDivert64.sys）")
-	ErrNotElevated     = errors.New("透明代理尚未授权启用")
+	ErrUACDenied     = errors.New("已取消管理员授权，暂未接管应用流量")
+	ErrHelperMissing = errors.New("缺少代理运行组件（ProcCageHelper.exe / ProxyBridgeCore.dll / WinDivert64.sys）")
+	ErrNotElevated   = errors.New("尚未获得管理员权限")
 )
 
 var (
