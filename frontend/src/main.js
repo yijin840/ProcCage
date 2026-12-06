@@ -3,7 +3,7 @@ import mark from './assets/mark.svg';
 import {
   GetState, RefreshEgress, GetNodeGroup, SelectNode, ApplyNode, AddApp,
   ScanPreview, RemoveApp, SetConfig, OpenConfigDir, OpenLogDir, Quit,
-  LaunchApp, StopApp, ToggleApp, ConnectChannel, DisconnectChannel, DiscoveredApps, InspectResiduals, CleanResiduals, PickExe, ClearError, ForceQuit, ExtensionScript, FocusApp
+  LaunchApp, StopApp, ToggleApp, ConnectChannel, DisconnectChannel, TestNodeDelay, DiscoveredApps, InspectResiduals, CleanResiduals, PickExe, ClearError, ForceQuit, ExtensionScript, FocusApp
 } from '../wailsjs/go/main/App';
 import { EventsOn, WindowHide } from '../wailsjs/runtime/runtime';
 
@@ -20,6 +20,8 @@ let residual = null;
 let discovered = [];
 let nodeSearch = '';
 let nodeScroll = null;
+let nodeDelays = new Map();
+let testingNode = '';
 let appSearch = '';
 let selectedApps = new Set();
 let notice = '';
@@ -262,13 +264,15 @@ function renderNodeSheet() {
     const items = members.map(n => {
       const cur = n === selected;
       const pen = n === pending;
-      return `<button class="node-row ${cur ? 'current' : ''} ${pen ? 'pending' : ''}" data-node="${esc(n)}" ${n.toLocaleLowerCase().includes(nodeSearch.toLocaleLowerCase()) ? '' : 'hidden'}>
+      const result = nodeDelays.get(n);
+      const label = testingNode === n ? '测速中…' : result === undefined ? '测速' : typeof result === 'number' ? `${result} ms` : '失败 · 重试';
+      return `<div class="node-entry" data-filter-node="${esc(n)}" ${n.toLocaleLowerCase().includes(nodeSearch.toLocaleLowerCase()) ? '' : 'hidden'}><button class="node-row ${cur ? 'current' : ''} ${pen ? 'pending' : ''}" data-node="${esc(n)}">
         <span class="node-mark"></span>
         <span class="node-name">${esc(n)}</span>
         ${cur ? '<span class="node-badge">当前</span>' : (pen ? '<span class="node-badge pending">待应用</span>' : '')}
-      </button>`;
+      </button><button class="node-delay ${result === 'error' ? 'failed' : ''}" data-test-node="${esc(n)}" ${testingNode ? 'disabled' : ''} title="测试该节点到检测服务的延迟">${esc(label)}</button></div>`;
     }).join('');
-    body = `<div class="node-scroll">${items}</div>
+    body = `<div class="node-scroll">${items}</div><div class="sheet-note">手动测速显示连接延迟，结果仅供参考。</div>
       ${state.nodeError ? `<div class="warn-line bad">${esc(state.nodeError)}</div>` : ''}
       <div class="sheet-actions">
         <button class="btn" data-act="close-overlay">取消</button>
@@ -481,11 +485,22 @@ function bindEvents() {
       render();
     });
   });
+  app.querySelectorAll('[data-test-node]').forEach(el => {
+    el.addEventListener('click', async () => {
+      if (testingNode) return;
+      const name = el.dataset.testNode;
+      testingNode = name; nodeDelays.delete(name); render();
+      try { nodeDelays.set(name, await TestNodeDelay(name)); }
+      catch (e) { nodeDelays.set(name, 'error'); state.nodeError = `${name}：${String(e && e.message ? e.message : e)}`; }
+      testingNode = '';
+      if (overlay === 'nodes') render();
+    });
+  });
 
   const ns = document.getElementById('nodeSearch');
   if (ns) ns.addEventListener('input', () => {
     nodeSearch = ns.value;
-    document.querySelectorAll('[data-node]').forEach(row => { row.hidden = !row.dataset.node.toLocaleLowerCase().includes(nodeSearch.toLocaleLowerCase()); });
+    document.querySelectorAll('[data-filter-node]').forEach(row => { row.hidden = !row.dataset.filterNode.toLocaleLowerCase().includes(nodeSearch.toLocaleLowerCase()); });
   });
 
   const as = document.getElementById('appSearch');
