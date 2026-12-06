@@ -24,6 +24,7 @@ export namespace channel {
 export namespace main {
 	
 	export class AppView {
+	    packageFamily?: string;
 	    name: string;
 	    exePath: string;
 	    enabled: boolean;
@@ -39,6 +40,7 @@ export namespace main {
 	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.packageFamily = source["packageFamily"];
 	        this.name = source["name"];
 	        this.exePath = source["exePath"];
 	        this.enabled = source["enabled"];
@@ -70,6 +72,7 @@ export namespace main {
 	    }
 	}
 	export class EgressView {
+	    status: string;
 	    ip: string;
 	    region: string;
 	    city: string;
@@ -89,6 +92,7 @@ export namespace main {
 	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.status = source["status"];
 	        this.ip = source["ip"];
 	        this.region = source["region"];
 	        this.city = source["city"];
@@ -124,6 +128,9 @@ export namespace main {
 	    }
 	}
 	export class ViewState {
+	    activeNode: string;
+	    corePath: string;
+	    egressService: string;
 	    guard: string;
 	    guardText: string;
 	    channelState: string;
@@ -162,6 +169,9 @@ export namespace main {
 	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.activeNode = source["activeNode"];
+	        this.corePath = source["corePath"];
+	        this.egressService = source["egressService"];
 	        this.guard = source["guard"];
 	        this.guardText = source["guardText"];
 	        this.channelState = source["channelState"];

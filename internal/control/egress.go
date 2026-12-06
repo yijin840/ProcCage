@@ -43,6 +43,23 @@ var probeURLs = []string{
 
 // ProbeEgress measures the exit through the SOCKS5 endpoint at port.
 func ProbeEgress(port int) (*EgressInfo, error) {
+	return ProbeEgressWithService(port, "auto")
+}
+
+func ProbeEgressWithService(port int, service string) (*EgressInfo, error) {
+	urls := probeURLs
+	if service != "" && service != "auto" {
+		urls = nil
+		for _, u := range probeURLs {
+			if strings.Contains(u, service) {
+				urls = []string{u}
+				break
+			}
+		}
+		if len(urls) == 0 {
+			return nil, fmt.Errorf("不支持的出口检测服务")
+		}
+	}
 	dialer, err := proxy.SOCKS5("tcp", fmt.Sprintf("127.0.0.1:%d", port), nil, proxy.Direct)
 	if err != nil {
 		return nil, err
@@ -60,7 +77,7 @@ func ProbeEgress(port int) (*EgressInfo, error) {
 	defer tr.CloseIdleConnections()
 
 	var lastErr error
-	for _, url := range probeURLs {
+	for _, url := range urls {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		req.Header.Set("User-Agent", "ProcCage/1.0")

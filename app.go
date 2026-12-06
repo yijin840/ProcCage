@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -55,10 +56,11 @@ const (
 // AppView is one row of the application list, with the single primary action
 // the UI should offer.
 type AppView struct {
-	Name    string          `json:"name"`
-	ExePath string          `json:"exePath"`
-	Enabled bool            `json:"enabled"`
-	State   AppRuntimeState `json:"state"`
+	PackageFamily string          `json:"packageFamily,omitempty"`
+	Name          string          `json:"name"`
+	ExePath       string          `json:"exePath"`
+	Enabled       bool            `json:"enabled"`
+	State         AppRuntimeState `json:"state"`
 	// Icon is a PNG data URI extracted from the executable, empty when the
 	// extraction failed and the UI must draw a neutral default instead.
 	Icon      string `json:"icon"`
@@ -72,6 +74,7 @@ type AppView struct {
 // metadata query is not a protection failure, and a successful one is not a
 // protection success.
 type EgressView struct {
+	Status    string `json:"status"`
 	IP        string `json:"ip"`
 	Region    string `json:"region"`
 	City      string `json:"city"`
@@ -93,6 +96,9 @@ type EgressView struct {
 
 // ViewState 是前端唯一的状态来源
 type ViewState struct {
+	ActiveNode    string             `json:"activeNode"`
+	CorePath      string             `json:"corePath"`
+	EgressService string             `json:"egressService"`
 	Guard         channel.GuardState `json:"guard"`
 	GuardText     string             `json:"guardText"`
 	ChannelState  channel.State      `json:"channelState"`
@@ -177,7 +183,8 @@ type App struct {
 	winVisible atomic.Bool
 	closing    atomic.Bool
 	// managed tracks the processes ProcCage launched.
-	managed map[string]*launcher.Process
+	managed       map[string]*launcher.Process
+	nativeManaged map[string]*exec.Cmd
 	// switching blocks the poll while a node change is applied, so a
 	// half-applied transition is never reported.
 	switching atomic.Bool
@@ -197,7 +204,8 @@ type App struct {
 	// gateOpen is the relay gate position last applied by reconcile. Tracking it
 	// is what lets a healthy periodic refresh leave live connections alone:
 	// pause/resume only runs on a transition, never on every tick.
-	gateOpen bool
+	gateOpen      bool
+	clashFailures int
 	// icons extracts real executable icons for the app list, with its own cache.
 	icons *icons.Library
 }
@@ -214,14 +222,15 @@ func NewApp() *App {
 	_ = os.MkdirAll(binDir, 0o755)
 
 	a := &App{
-		cfgDir:   cfgDir,
-		binDir:   binDir,
-		store:    config.NewStore(cfgDir),
-		firewall: fallback.New(),
-		state:    ViewState{Apps: []AppView{}, NodeMembers: []string{}},
-		stopCh:   make(chan struct{}),
-		managed:  map[string]*launcher.Process{},
-		icons:    icons.New(),
+		cfgDir:        cfgDir,
+		binDir:        binDir,
+		store:         config.NewStore(cfgDir),
+		firewall:      fallback.New(),
+		state:         ViewState{Apps: []AppView{}, NodeMembers: []string{}},
+		stopCh:        make(chan struct{}),
+		managed:       map[string]*launcher.Process{},
+		nativeManaged: map[string]*exec.Cmd{},
+		icons:         icons.New(),
 	}
 	if l, err := launcher.New(filepath.Join(binDir, "hook64.dll")); err == nil {
 		a.launcher = l
@@ -549,6 +558,7 @@ func (a *App) showWindow() {
 		return
 	}
 	runtime.WindowShow(a.ctx)
+	runtime.WindowUnminimise(a.ctx)
 	a.winVisible.Store(true)
 }
 
@@ -615,24 +625,42 @@ func (a *App) egressInfoLoop() {
 func (a *App) updateEgressInfo() {
 	a.egressMu.Lock()
 	defer a.egressMu.Unlock()
-
-	port := a.channelTarget()
+	seq := a.verifySeq.Load()
+	a.dedicatedMu.Lock()
+	port := a.dedicatedPort
+	a.dedicatedMu.Unlock()
+	a.mu.Lock()
+	if a.verifySeq.Load() != seq {
+		a.mu.Unlock()
+		return
+	}
+	service := a.cfg.EgressService
+	a.state.Egress.Status = "checking"
+	a.state.Egress.Error = ""
+	a.state.Egress.VerifyError = ""
+	a.mu.Unlock()
+	a.notifyFrontend()
 	if port == 0 {
 		a.mu.Lock()
-		a.state.Egress.VerifyError = "专用入口不可用"
-		a.state.Egress.Error = ""
+		if a.verifySeq.Load() != seq {
+			a.mu.Unlock()
+			return
+		}
+		a.state.Egress.Status = "failed"
+		a.state.Egress.Error = "专用通道不可用"
+		a.state.Egress.Stale = a.state.Egress.IP != ""
 		a.mu.Unlock()
 		a.notifyFrontend()
 		return
 	}
-	seq := a.verifySeq.Load()
-	info, err := control.ProbeEgress(port)
+	info, err := control.ProbeEgressWithService(port, service)
+	a.mu.Lock()
 	if a.verifySeq.Load() != seq {
+		a.mu.Unlock()
 		return
 	}
-
-	a.mu.Lock()
 	if err != nil {
+		a.state.Egress.Status = "failed"
 		// Distinguish "never succeeded" from "this sample failed": showing old
 		// data without marking it is how a stale exit masquerades as current.
 		if a.state.Egress.IP == "" {
@@ -646,6 +674,8 @@ func (a *App) updateEgressInfo() {
 		return
 	}
 	eg := &a.state.Egress
+	eg.Status = "success"
+	eg.VerifyError = ""
 	eg.IP = info.IP
 	eg.Region = info.Region
 	eg.City = info.City
@@ -676,7 +706,7 @@ func (a *App) refresh() {
 	if a.switching.Load() {
 		return
 	}
-	a.reconcile()
+	a.refreshDedicated()
 }
 
 // reconcile derives the whole view state from live observations.

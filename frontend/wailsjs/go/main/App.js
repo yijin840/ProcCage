@@ -70,6 +70,10 @@ export function OpenConfigDir() {
   return window['go']['main']['App']['OpenConfigDir']();
 }
 
+export function OpenLogDir() {
+  return window['go']['main']['App']['OpenLogDir']();
+}
+
 export function PickExe() {
   return window['go']['main']['App']['PickExe']();
 }

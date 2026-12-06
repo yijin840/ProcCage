@@ -20,6 +20,8 @@ const (
 
 // AppConfig 是 ProcCage 的持久化配置
 type AppConfig struct {
+	CorePath      string `json:"core_path,omitempty"`
+	EgressService string `json:"egress_service,omitempty"`
 	// DedicatedNode is a local node name, not a copied credential. The actual
 	// outbound definition is loaded from the authorized source at startup.
 	DedicatedNode string `json:"dedicated_node,omitempty"`
@@ -65,9 +67,10 @@ type AppConfig struct {
 
 // App 是一个被托管的应用
 type App struct {
-	Name    string `json:"name"`
-	ExePath string `json:"exe_path"`
-	Enabled bool   `json:"enabled"`
+	PackageFamily string `json:"package_family,omitempty"`
+	Name          string `json:"name"`
+	ExePath       string `json:"exe_path"`
+	Enabled       bool   `json:"enabled"`
 	// ScanDir enables the directory scan that finds sibling executables.
 	ScanDir bool `json:"scan_dir"`
 	// Processes holds process names discovered for this app. Only paths inside
@@ -120,9 +123,10 @@ func Normalize(cfg *AppConfig) {
 	if cfg.Apps == nil {
 		cfg.Apps = []App{}
 	}
-	cfg.KillSwitch = true
-	cfg.BlockUDP = true
-	cfg.BlockIPv6 = true
+	// Legacy settings must never reactivate the retired firewall/hook path.
+	cfg.KillSwitch = false
+	cfg.BlockUDP = false
+	cfg.BlockIPv6 = false
 }
 
 func (s *Store) Save(cfg *AppConfig) error {

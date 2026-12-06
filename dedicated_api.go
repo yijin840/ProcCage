@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"time"
 
-	"ProcCage/internal/control"
 	"ProcCage/internal/mihomo"
 )
 
@@ -45,15 +44,19 @@ func (a *App) StartDedicatedNode(name string) (DedicatedStatus, error) {
 	if broken {
 		return DedicatedStatus{}, fmt.Errorf("配置异常，拒绝启动专用核心")
 	}
-	if err := a.ensureNoProtectedProcesses(); err != nil {
-		return DedicatedStatus{}, err
-	}
+	previousPort := a.dedicatedPort
 	if err := a.dedicated.Stop(); err != nil {
 		return DedicatedStatus{}, fmt.Errorf("停止旧专用核心失败: %w", err)
 	}
 	a.dedicatedPort = 0
 	a.dedicatedNode = ""
-	core, err := mihomo.LocateVergeCore()
+	a.mu.Lock()
+	core := a.cfg.CorePath
+	a.mu.Unlock()
+	var err error
+	if core == "" {
+		core, err = mihomo.LocateVergeCore()
+	}
 	if err != nil {
 		return DedicatedStatus{}, err
 	}
@@ -77,6 +80,9 @@ func (a *App) StartDedicatedNode(name string) (DedicatedStatus, error) {
 		}
 		port := listener.Addr().(*net.TCPAddr).Port
 		listener.Close()
+		if previousPort != 0 {
+			port = previousPort
+		}
 		if e = a.dedicated.Start(core, source, name, port, iface); e != nil {
 			lastErr = e
 			continue
@@ -94,14 +100,6 @@ func (a *App) StartDedicatedNode(name string) (DedicatedStatus, error) {
 			time.Sleep(100 * time.Millisecond)
 		}
 		if e == nil && owned {
-			var exit *control.EgressInfo
-			exit, e = control.ProbeEgress(port)
-			if e == nil {
-				owned, e = a.dedicated.OwnsListener(uint16(port))
-				if e == nil && !owned {
-					e = fmt.Errorf("专用入口归属发生变化")
-				}
-			}
 			if e == nil {
 				a.mu.Lock()
 				oldNode, oldIface, oldPort := a.cfg.DedicatedNode, a.cfg.DedicatedInterface, a.cfg.DedicatedPort
@@ -118,7 +116,9 @@ func (a *App) StartDedicatedNode(name string) (DedicatedStatus, error) {
 				if e == nil {
 					a.dedicatedPort = port
 					a.dedicatedNode = name
-					return DedicatedStatus{Node: name, Port: port, ProcessRunning: true, ListenerOwned: true, ExitIP: exit.IP}, nil
+					_, pid := a.dedicated.ProcessState()
+					a.logRuntime("专用核心已启动 pid=%d port=%d", pid, port)
+					return DedicatedStatus{Node: name, Port: port, ProcessRunning: true, ListenerOwned: true}, nil
 				}
 			}
 		}
@@ -140,9 +140,6 @@ func (a *App) StopDedicatedNode() error {
 	defer a.launchMu.Unlock()
 	a.dedicatedMu.Lock()
 	defer a.dedicatedMu.Unlock()
-	if err := a.ensureNoProtectedProcesses(); err != nil {
-		return err
-	}
 	if err := a.dedicated.Stop(); err != nil {
 		return err
 	}

@@ -35,8 +35,12 @@ func Running() []config.App {
 		}
 		path := windows.UTF16ToString(buf[:n])
 		app, ok := Classify(path)
-		if ok && !seen[app.Name] {
-			seen[app.Name] = true
+		key := strings.ToLower(app.PackageFamily + "|" + app.ExePath)
+		if app.PackageFamily != "" {
+			key = strings.ToLower(app.PackageFamily)
+		}
+		if ok && !seen[key] {
+			seen[key] = true
 			out = append(out, app)
 		}
 	}
@@ -47,9 +51,9 @@ func Running() []config.App {
 		}
 		for _, rel := range []string{filepath.Join("Programs", "Antigravity", "Antigravity.exe"), filepath.Join("Antigravity", "Antigravity.exe")} {
 			path := filepath.Join(root, rel)
-			if info, err := os.Stat(path); err == nil && !info.IsDir() && !seen["Antigravity"] {
+			if info, err := os.Stat(path); err == nil && !info.IsDir() && !seen[strings.ToLower("|"+path)] {
 				app, _ := Classify(path)
-				seen[app.Name] = true
+				seen[strings.ToLower("|"+path)] = true
 				out = append(out, app)
 			}
 		}
@@ -60,12 +64,57 @@ func Classify(path string) (config.App, bool) {
 	name := strings.ToLower(filepath.Base(path))
 	lower := strings.ToLower(filepath.ToSlash(path))
 	switch {
-	case name == "chatgpt.exe" && strings.Contains(lower, "openai.codex_"):
-		return config.App{Name: "Codex 桌面", ExePath: path, Enabled: true, Processes: []string{"ChatGPT.exe"}}, true
-	case name == "codex.exe" && strings.Contains(lower, "openai.codex_"):
-		return config.App{Name: "Codex 服务", ExePath: path, Enabled: true, Processes: []string{"codex.exe", "codex-code-mode-host.exe", "node_repl.exe"}}, true
+	case (name == "chatgpt.exe" || name == "codex.exe") && strings.Contains(lower, "openai.codex_"):
+		family := PackageFamily(path)
+		if name == "codex.exe" {
+			p := filepath.Join(filepath.Dir(path), "ChatGPT.exe")
+			if _, err := os.Stat(p); err != nil {
+				return config.App{}, false
+			}
+			path = p
+		}
+		return config.App{Name: "Codex", ExePath: path, PackageFamily: family, Enabled: true, Processes: []string{"ChatGPT.exe"}}, true
 	case name == "antigravity.exe":
 		return config.App{Name: "Antigravity", ExePath: path, Enabled: true, ScanDir: true, Processes: []string{filepath.Base(path)}}, true
 	}
 	return config.App{}, false
+}
+
+// PackageFamily extracts the stable name and publisher ID from an MSIX path.
+func PackageFamily(path string) string {
+	partsPath := strings.Split(filepath.ToSlash(path), "/")
+	for i, part := range partsPath {
+		if i == 0 || !strings.EqualFold(partsPath[i-1], "WindowsApps") {
+			continue
+		}
+		parts := strings.Split(part, "_")
+		if len(parts) >= 5 && parts[0] != "" && parts[len(parts)-1] != "" {
+			return strings.ToLower(parts[0] + "_" + parts[len(parts)-1])
+		}
+	}
+	return ""
+}
+
+// ResolvePackageEntry finds the same entry after an MSIX version update.
+func ResolvePackageEntry(path, family string) string {
+	if family == "" {
+		return path
+	}
+	if _, err := os.Stat(path); err == nil {
+		return path
+	}
+	parts := strings.Split(filepath.Clean(path), string(filepath.Separator))
+	for i := 1; i < len(parts); i++ {
+		if !strings.EqualFold(parts[i-1], "WindowsApps") {
+			continue
+		}
+		root := strings.Join(parts[:i], string(filepath.Separator))
+		matches, _ := filepath.Glob(filepath.Join(root, "*", filepath.Join(parts[i+1:]...)))
+		for j := len(matches) - 1; j >= 0; j-- {
+			if strings.EqualFold(PackageFamily(matches[j]), family) {
+				return matches[j]
+			}
+		}
+	}
+	return path
 }

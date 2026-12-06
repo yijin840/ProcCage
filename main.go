@@ -36,6 +36,10 @@ func main() {
 			Assets: assets,
 		},
 		OnStartup: app.startup,
+		SingleInstanceLock: &options.SingleInstanceLock{
+			UniqueId:               "ProcCage-v1-a498a10b",
+			OnSecondInstanceLaunch: func(options.SecondInstanceData) { app.showWindow() },
+		},
 		Bind: []interface{}{
 			app,
 		},
