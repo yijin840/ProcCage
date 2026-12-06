@@ -103,6 +103,13 @@ func ResolvePackageEntry(path, family string) string {
 	if _, err := os.Stat(path); err == nil {
 		return path
 	}
+	// WindowsApps may not permit directory enumeration. An already-running
+	// instance supplies the current entry path without requiring package scans.
+	for _, app := range Running() {
+		if strings.EqualFold(app.PackageFamily, family) && strings.EqualFold(filepath.Base(app.ExePath), filepath.Base(path)) {
+			return app.ExePath
+		}
+	}
 	parts := strings.Split(filepath.Clean(path), string(filepath.Separator))
 	for i := 1; i < len(parts); i++ {
 		if !strings.EqualFold(parts[i-1], "WindowsApps") {
