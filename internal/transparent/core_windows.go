@@ -165,22 +165,11 @@ func (c *Core) SetLogFunc(fn func(string)) {
 		c.setLogCallback.Call(0)
 		return
 	}
-	c.logCb = syscall.NewCallbackCDecl(func(ptr uintptr) uintptr {
-		if ptr == 0 {
+	c.logCb = syscall.NewCallbackCDecl(func(ptr *byte) uintptr {
+		if ptr == nil {
 			return 0
 		}
-		// Read C string safely up to 1024 bytes
-		var buf [1024]byte
-		n := 0
-		for n < len(buf) {
-			b := *(*byte)(unsafe.Pointer(ptr + uintptr(n)))
-			if b == 0 {
-				break
-			}
-			buf[n] = b
-			n++
-		}
-		fn(string(buf[:n]))
+		fn(windows.BytePtrToString(ptr))
 		return 0
 	})
 	c.setLogCallback.Call(c.logCb)
