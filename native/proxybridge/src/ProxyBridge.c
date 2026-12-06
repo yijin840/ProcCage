@@ -72,11 +72,33 @@ volatile LONG port_direct_bitmap[2048]  = {0};  // 8 KB
 
 UINT16 g_local_relay_port = LOCAL_PROXY_PORT;
 UINT16 g_local_udp_relay_port = LOCAL_UDP_RELAY_PORT;
+static DWORD g_loopback_if_idx = 1;
 volatile LONG g_clash_proxy_port = 0;
 volatile LONG g_dedicated_proxy_port = 0;
 volatile LONG g_excluded_pid = 0;
 LogCallback g_log_callback = NULL;
 ConnectionCallback g_connection_callback = NULL;
+
+static void redirect_to_loopback_v4(PWINDIVERT_IPHDR ip, PWINDIVERT_ADDRESS addr)
+{
+    ip->SrcAddr = htonl(INADDR_LOOPBACK);
+    ip->DstAddr = htonl(INADDR_LOOPBACK);
+    addr->Outbound = TRUE;
+    addr->Loopback = TRUE;
+    addr->Network.IfIdx = g_loopback_if_idx;
+    addr->Network.SubIfIdx = 0;
+}
+
+static void redirect_to_loopback_v6(PWINDIVERT_IPV6HDR ip6, PWINDIVERT_ADDRESS addr)
+{
+    static const UINT8 lb6[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
+    memcpy(ip6->SrcAddr, lb6, 16);
+    memcpy(ip6->DstAddr, lb6, 16);
+    addr->Outbound = TRUE;
+    addr->Loopback = TRUE;
+    addr->Network.IfIdx = g_loopback_if_idx;
+    addr->Network.SubIfIdx = 0;
+}
 
 // The destination shown in the Connections log: "name (ip)" when the DNS snoop cache knows the name
 // (issue #247), else just the IP. ip6 is NULL for IPv4 (ip4 is in network order, as the cache keys it).
@@ -268,12 +290,18 @@ DWORD WINAPI packet_processor(LPVOID arg)
                     if (sp == g_local_udp_relay_port)
                     {
                         if (!udp_hdr_strip(packet, &packet_len, NULL, ipv6_header, udp_header)) continue;
-                        // ::1 loopback: keep OUTBOUND so the loopback adapter echo
-                        // delivers reliably (same reasoning as IPv4 path below).
-                        // Non-loopback: inject INBOUND.
-                        static const UINT8 _lb6r[16]={0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
-                        if (memcmp(ipv6_header->DstAddr, _lb6r, 16) != 0)
+                        UINT8 orig_src6[16];
+                        UINT32 orig_if = 0, orig_sub = 0;
+                        if (!get_connection_reply_v6(dp, TRUE, orig_src6, NULL, NULL, &orig_if, &orig_sub))
+                            continue;
+                        memcpy(ipv6_header->DstAddr, orig_src6, 16);
+                        if (!is_loopback_v6(orig_src6))
+                        {
                             addr.Outbound = FALSE;
+                            addr.Loopback = FALSE;
+                            addr.Network.IfIdx = orig_if;
+                            addr.Network.SubIfIdx = orig_sub;
+                        }
                         goto ipv6u_send;
                     }
 
@@ -281,16 +309,7 @@ DWORD WINAPI packet_processor(LPVOID arg)
                     {
                         if (!udp_hdr_insert(packet, &packet_len, NULL, ipv6_header, udp_header)) continue;
                         udp_header->DstPort = htons(g_local_udp_relay_port);
-                        static const UINT8 _lb6u2[16]={0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
-                        BOOL both_lb=(memcmp(ipv6_header->SrcAddr,_lb6u2,16)==0&&memcmp(ipv6_header->DstAddr,_lb6u2,16)==0);
-                        if (!both_lb)
-                        {
-                            UINT32 tmp[4];
-                            memcpy(tmp,ipv6_header->DstAddr,16);
-                            memcpy(ipv6_header->DstAddr,ipv6_header->SrcAddr,16);
-                            memcpy(ipv6_header->SrcAddr,tmp,16);
-                            addr.Outbound = FALSE;
-                        }
+                        redirect_to_loopback_v6(ipv6_header, &addr);
                         goto ipv6u_send;
                     }
 
@@ -375,23 +394,10 @@ DWORD WINAPI packet_processor(LPVOID arg)
                             continue;
                         }
                         add_connection_v6(sp, TRUE, (const UINT8*)ipv6_header->SrcAddr, (const UINT8*)ipv6_header->DstAddr, dp, pcid6u, pid6u, g_tl_rule_id);
+                        set_connection_iface(sp, TRUE, TRUE, addr.Network.IfIdx, addr.Network.SubIfIdx);
                         if (!udp_hdr_insert(packet, &packet_len, NULL, ipv6_header, udp_header)) continue;
                         udp_header->DstPort = htons(g_local_udp_relay_port);
-                        static const UINT8 _lb6up[16]={0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
-                        BOOL both_lb=(memcmp(ipv6_header->SrcAddr,_lb6up,16)==0&&memcmp(ipv6_header->DstAddr,_lb6up,16)==0);
-                        if (both_lb)
-                        {
-                            memset(ipv6_header->DstAddr, 0, 16);
-                            ((UINT8*)ipv6_header->DstAddr)[15] = 1;
-                        }
-                        else
-                        {
-                            UINT32 tmp[4];
-                            memcpy(tmp, ipv6_header->DstAddr, 16);
-                            memcpy(ipv6_header->DstAddr, ipv6_header->SrcAddr, 16);
-                            memcpy(ipv6_header->SrcAddr, tmp, 16);
-                            addr.Outbound = FALSE;
-                        }
+                        redirect_to_loopback_v6(ipv6_header, &addr);
                         goto ipv6u_send;
                     }
                     else
@@ -451,26 +457,25 @@ DWORD WINAPI packet_processor(LPVOID arg)
                     }
                 }
 
-                // relay response: restore original src port and fix up addresses
+                // relay response: restore original src/dst and interface
                 if (sp == (UINT16)g_local_relay_port)
                 {
                     UINT16 client_sp = ntohs(tcp_header->DstPort);
+                    UINT8  orig_src6[16];
                     UINT8  orig_dst6[16];
                     UINT16 orig_dst_port = 0;
-                    UINT32 dummy_cfg = 0;
-                    get_connection_full_v6(client_sp, FALSE, orig_dst6, &orig_dst_port, &dummy_cfg);
+                    UINT32 orig_if = 0, orig_sub = 0;
+                    if (!get_connection_reply_v6(client_sp, FALSE, orig_src6, orig_dst6, &orig_dst_port, &orig_if, &orig_sub))
+                        continue;
                     if (orig_dst_port) tcp_header->SrcPort = htons(orig_dst_port);
-
-                    static const UINT8 _lb6[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
-                    BOOL both_lb = (memcmp(ipv6_header->SrcAddr, _lb6, 16) == 0 &&
-                                    memcmp(ipv6_header->DstAddr, _lb6, 16) == 0);
-                    if (!both_lb)
+                    memcpy(ipv6_header->SrcAddr, orig_dst6, 16);
+                    memcpy(ipv6_header->DstAddr, orig_src6, 16);
+                    if (!is_loopback_v6(orig_src6))
                     {
-                        UINT32 tmp[4];
-                        memcpy(tmp, ipv6_header->DstAddr, 16);
-                        memcpy(ipv6_header->DstAddr, ipv6_header->SrcAddr, 16);
-                        memcpy(ipv6_header->SrcAddr, tmp, 16);
                         addr.Outbound = FALSE;
+                        addr.Loopback = FALSE;
+                        addr.Network.IfIdx = orig_if;
+                        addr.Network.SubIfIdx = orig_sub;
                     }
                     if (tcp_header->Rst) remove_connection(client_sp, FALSE, TRUE);
                     else if (tcp_header->Fin) connection_fin(client_sp, TRUE, 2);
@@ -482,18 +487,7 @@ DWORD WINAPI packet_processor(LPVOID arg)
                     if (tcp_header->Rst) { remove_connection(sp, FALSE, TRUE); port_clear(sp); }
                     else if (tcp_header->Fin) connection_fin(sp, TRUE, 1);
                     tcp_header->DstPort = htons(g_local_relay_port);
-
-                    static const UINT8 _lb6t[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
-                    BOOL both_lb = (memcmp(ipv6_header->SrcAddr, _lb6t, 16) == 0 &&
-                                    memcmp(ipv6_header->DstAddr, _lb6t, 16) == 0);
-                    if (!both_lb)
-                    {
-                        UINT32 tmp[4];
-                        memcpy(tmp, ipv6_header->DstAddr, 16);
-                        memcpy(ipv6_header->DstAddr, ipv6_header->SrcAddr, 16);
-                        memcpy(ipv6_header->SrcAddr, tmp, 16);
-                        addr.Outbound = FALSE;
-                    }
+                    redirect_to_loopback_v6(ipv6_header, &addr);
                     goto ipv6_send;
                 }
 
@@ -601,21 +595,10 @@ DWORD WINAPI packet_processor(LPVOID arg)
                         continue;
                     }
                     add_connection_v6(sp, FALSE, (const UINT8*)ipv6_header->SrcAddr, (const UINT8*)ipv6_header->DstAddr, dp, proxy_config_id6, pid6, g_tl_rule_id);
+                    set_connection_iface(sp, FALSE, TRUE, addr.Network.IfIdx, addr.Network.SubIfIdx);
                     port_set_decided(sp);
                     tcp_header->DstPort = htons(g_local_relay_port);
-
-                    static const UINT8 _lb6p[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
-                    BOOL both_lb = (memcmp(ipv6_header->SrcAddr, _lb6p, 16) == 0 &&
-                                    memcmp(ipv6_header->DstAddr, _lb6p, 16) == 0);
-                    if (!both_lb)
-                    {
-                        UINT32 tmp[4];
-                        memcpy(tmp, ipv6_header->DstAddr, 16);
-                        memcpy(ipv6_header->DstAddr, ipv6_header->SrcAddr, 16);
-                        memcpy(ipv6_header->SrcAddr, tmp, 16);
-                        addr.Outbound = FALSE;
-                    }
-                    // loopback (::1→::1): just changed DstPort, keep Outbound=TRUE
+                    redirect_to_loopback_v6(ipv6_header, &addr);
                     goto ipv6_send;
                 }
             }
@@ -643,17 +626,21 @@ DWORD WINAPI packet_processor(LPVOID arg)
                     // relay -> app: the header the relay kept names the real sender
                     if (udp_hdr_strip(packet, &packet_len, ip_header, NULL, udp_header))
                     {
-                        // loopback need outbound injection inbound dont work on windows loopback
-                        // bcz fast path skip the recive layer we inject into
-                        // outbound makes loopback echo it back as inbound which actualy reach socket
-                        // impostor flag stops it getting recaptured again
-                        // for real nic inbound injection works fine no extra hop
-                        BYTE dst_first_octet = (ntohl(ip_header->DstAddr) >> 24) & 0xFF;
+                        UINT32 orig_src_ip = 0, orig_if = 0, orig_sub = 0;
+                        if (!get_connection_reply_v4(ntohs(udp_header->DstPort), TRUE, &orig_src_ip, NULL, NULL, &orig_if, &orig_sub))
+                            continue;
+                        ip_header->DstAddr = orig_src_ip;
+                        BYTE dst_first_octet = (ntohl(orig_src_ip) >> 24) & 0xFF;
                         if (dst_first_octet != 127)
+                        {
                             addr.Outbound = FALSE;
+                            addr.Loopback = FALSE;
+                            addr.Network.IfIdx = orig_if;
+                            addr.Network.SubIfIdx = orig_sub;
+                        }
                         // else: stay OUTBOUND - loopback echo delivers the packet
                     }
-                    else continue;   // not a relay datagram: a source port 34011 would be refused by the app anyway
+                    else continue;
                 }
                 else if (udp_own_port(ntohs(udp_header->SrcPort)) ||
                          (addr.Loopback && udp_own_port(ntohs(udp_header->DstPort))))
@@ -665,21 +652,8 @@ DWORD WINAPI packet_processor(LPVOID arg)
                 else if (udp_flow_validate(ntohs(udp_header->SrcPort), FALSE, ip_header->DstAddr, NULL, ntohs(udp_header->DstPort)))
                 {
                     if (!udp_hdr_insert(packet, &packet_len, ip_header, NULL, udp_header)) continue;
-                    udp_header->DstPort = htons(LOCAL_UDP_RELAY_PORT);
-
-                    BYTE src_first_octet = (ntohl(ip_header->SrcAddr) >> 24) & 0xFF;
-                    BOOL src_is_loopback = (src_first_octet == 127);
-                    if (src_is_loopback)
-                    {
-                        ip_header->DstAddr = htonl(INADDR_LOOPBACK);
-                    }
-                    else
-                    {
-                        UINT32 temp_addr = ip_header->DstAddr;
-                        ip_header->DstAddr = ip_header->SrcAddr;
-                        ip_header->SrcAddr = temp_addr;
-                        addr.Outbound = FALSE;
-                    }
+                    udp_header->DstPort = htons(g_local_udp_relay_port);
+                    redirect_to_loopback_v4(ip_header, &addr);
                 }
                 else
                 {
@@ -789,28 +763,12 @@ DWORD WINAPI packet_processor(LPVOID arg)
                     if (action == RULE_ACTION_PROXY)
                     {
                         add_connection(src_port, TRUE, src_ip, dest_ip, dest_port, proxy_config_id, pid, g_tl_rule_id);
+                        set_connection_iface(src_port, TRUE, FALSE, addr.Network.IfIdx, addr.Network.SubIfIdx);
                         if (!udp_hdr_insert(packet, &packet_len, ip_header, NULL, udp_header)) continue;
 
-                        // redirect to UDP relay server at 127.0.0.1:34011
+                        // redirect to loopback-only UDP relay server
                         udp_header->DstPort = htons(g_local_udp_relay_port);
-
-                        // check if source is localhost
-                        BYTE src_first_octet = (ntohl(ip_header->SrcAddr) >> 24) & 0xFF;
-                        BOOL src_is_loopback = (src_first_octet == 127);
-
-                        if (src_is_loopback)
-                        {
-                            ip_header->DstAddr = htonl(INADDR_LOOPBACK);
-                        }
-                        else
-                        {
-                            UINT32 temp_addr = ip_header->DstAddr;
-                            ip_header->DstAddr = ip_header->SrcAddr;
-                            ip_header->SrcAddr = temp_addr;
-                            addr.Outbound = FALSE;
-                        }
-                        // for loopback we need keep as outbound (127.x.x.x -> 127.0.0.1)
-
+                        redirect_to_loopback_v4(ip_header, &addr);
                     }
                     else
                     {
@@ -824,7 +782,7 @@ DWORD WINAPI packet_processor(LPVOID arg)
             }
             else
             {
-                if (udp_header->DstPort != htons(LOCAL_UDP_RELAY_PORT))
+                if (udp_header->DstPort != htons(g_local_udp_relay_port))
                 {
                     // Snoop DNS responses to build the IP→hostname cache used by
                     // socks5_connect_domain() so that SOCKS5 proxies receive the
@@ -903,22 +861,23 @@ DWORD WINAPI packet_processor(LPVOID arg)
             if (tcp_header->SrcPort == htons(g_local_relay_port))
             {
                 UINT16 dst_port = ntohs(tcp_header->DstPort);
-                UINT32 orig_dest_ip;
-                UINT16 orig_dest_port;
+                UINT32 orig_src_ip = 0, orig_dest_ip = 0, orig_if = 0, orig_sub = 0;
+                UINT16 orig_dest_port = 0;
 
-                if (get_connection(dst_port, FALSE, &orig_dest_ip, &orig_dest_port))
-                    tcp_header->SrcPort = htons(orig_dest_port);
+                if (!get_connection_reply_v4(dst_port, FALSE, &orig_src_ip, &orig_dest_ip, &orig_dest_port, &orig_if, &orig_sub))
+                    continue;
 
-                BYTE src_first = (ntohl(ip_header->SrcAddr) >> 24) & 0xFF;
-                BYTE dst_first = (ntohl(ip_header->DstAddr) >> 24) & 0xFF;
-                BOOL is_loopback = (src_first == 127 && dst_first == 127);
+                tcp_header->SrcPort = htons(orig_dest_port);
+                ip_header->SrcAddr = orig_dest_ip;
+                ip_header->DstAddr = orig_src_ip;
 
-                if (!is_loopback)
+                BYTE dst_first = (ntohl(orig_src_ip) >> 24) & 0xFF;
+                if (dst_first != 127)
                 {
-                    UINT32 temp_addr = ip_header->DstAddr;
-                    ip_header->DstAddr = ip_header->SrcAddr;
-                    ip_header->SrcAddr = temp_addr;
                     addr.Outbound = FALSE;
+                    addr.Loopback = FALSE;
+                    addr.Network.IfIdx = orig_if;
+                    addr.Network.SubIfIdx = orig_sub;
                 }
 
                 if (tcp_header->Rst)
@@ -939,19 +898,7 @@ DWORD WINAPI packet_processor(LPVOID arg)
                     connection_fin(src_port, FALSE, 1);
 
                 tcp_header->DstPort = htons(g_local_relay_port);
-
-                BYTE src_first = (ntohl(ip_header->SrcAddr) >> 24) & 0xFF;
-                BYTE dst_first = (ntohl(ip_header->DstAddr) >> 24) & 0xFF;
-                BOOL is_loopback = (src_first == 127 && dst_first == 127);
-
-                if (!is_loopback)
-                {
-                    UINT32 temp_addr = ip_header->DstAddr;
-                    ip_header->DstAddr = ip_header->SrcAddr;
-                    ip_header->SrcAddr = temp_addr;
-                    addr.Outbound = FALSE;
-                }
-
+                redirect_to_loopback_v4(ip_header, &addr);
             }
             else
             {
@@ -1071,34 +1018,14 @@ DWORD WINAPI packet_processor(LPVOID arg)
                     continue;
                 }
                 add_connection(src_port, FALSE, src_ip, orig_dest_ip, orig_dest_port, proxy_config_id, pid, g_tl_rule_id);
+                set_connection_iface(src_port, FALSE, FALSE, addr.Network.IfIdx, addr.Network.SubIfIdx);
                 // Mark this port as decided (not direct) so subsequent packets from
                 // the same source port skip the rule check.  The is_connection_tracked
                 // branch above handles the actual per-packet redirect.
                 port_set_decided(src_port);
 
                 tcp_header->DstPort = htons(g_local_relay_port);
-
-                // check if this is localhost -> localhost traffic
-                BYTE src_first_octet = (ntohl(ip_header->SrcAddr) >> 24) & 0xFF;
-                BYTE dst_first_octet = (ntohl(ip_header->DstAddr) >> 24) & 0xFF;
-                BOOL is_loopback_to_loopback = (src_first_octet == 127 && dst_first_octet == 127);
-
-                if (is_loopback_to_loopback)
-                {
-                    // for localhost -> localhost just change port, keep as outbound
-                    // dont swap IPs Windows loopback routing needs both to stay 127.x.x.x
-                    log_message("[PACKET] Loopback redirect: 127.x.x.x:%d -> 127.x.x.x:%d (relay port %d)",
-                        ntohs(tcp_header->SrcPort), orig_dest_port, g_local_relay_port);
-                    // addr.Outbound stays TRUE
-                }
-                else
-                {
-                    // for normal traffic: swap IPs and mark as inbound (standard relay behavior)
-                    UINT32 temp_addr = ip_header->DstAddr;
-                    ip_header->DstAddr = ip_header->SrcAddr;
-                    ip_header->SrcAddr = temp_addr;
-                    addr.Outbound = FALSE;
-                }
+                redirect_to_loopback_v4(ip_header, &addr);
                 }
             }
         }
@@ -1279,6 +1206,11 @@ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
     InitializeSRWLock(&lock);
     dns_cache_init();
     udp_direct_reset();
+    {
+        DWORD lb_if = 1;
+        if (GetBestInterface(htonl(INADDR_LOOPBACK), &lb_if) == NO_ERROR && lb_if != 0)
+            g_loopback_if_idx = lb_if;
+    }
 
     // If domain rules were configured before start, flush the OS DNS cache so the very
     // first connections re-resolve on the wire and populate our IP->hostname snoop cache.

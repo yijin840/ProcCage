@@ -107,6 +107,8 @@ typedef struct CONNECTION_INFO {
     BOOL   is_ipv6;
     UINT8  src_ip6[16];        // raw IPv6 src (only valid when is_ipv6)
     UINT8  orig_dest_ip6[16];  // raw IPv6 dest (only valid when is_ipv6)
+    UINT32 if_idx;             // original WinDivert interface index for inbound reply injection
+    UINT32 sub_if_idx;         // original WinDivert sub-interface index
     struct CONNECTION_INFO *next;      // chain in the table (keyed by src_port)
     UINT8  fin_flags;                  // TCP: 1 = app sent FIN, 2 = relay sent FIN (entry dropped when both seen)
     DWORD  pid;                        // owning process (shown in the live connections view)
@@ -373,6 +375,9 @@ int http_connect(SOCKET s, UINT32 dest_ip, UINT16 dest_port, const PROXY_CONFIG 
 // ---- pb_conntrack.c ----
 void add_connection(UINT16 src_port, BOOL is_udp, UINT32 src_ip, UINT32 dest_ip, UINT16 dest_port, UINT32 proxy_config_id, DWORD pid, UINT32 rule_id);
 void add_connection_v6(UINT16 src_port, BOOL is_udp, const UINT8 src_ip6[16], const UINT8 dest_ip6[16], UINT16 dest_port, UINT32 proxy_config_id, DWORD pid, UINT32 rule_id);
+void set_connection_iface(UINT16 src_port, BOOL is_udp, BOOL is_ipv6, UINT32 if_idx, UINT32 sub_if_idx);
+BOOL get_connection_reply_v4(UINT16 src_port, BOOL is_udp, UINT32 *src_ip, UINT32 *dest_ip, UINT16 *dest_port, UINT32 *if_idx, UINT32 *sub_if_idx);
+BOOL get_connection_reply_v6(UINT16 src_port, BOOL is_udp, UINT8 src_ip6[16], UINT8 dest_ip6[16], UINT16 *dest_port, UINT32 *if_idx, UINT32 *sub_if_idx);
 BOOL get_connection_full_v6(UINT16 src_port, BOOL is_udp, UINT8 dest_ip6[16], UINT16 *dest_port, UINT32 *proxy_config_id);
 // The UDP relay's view of a proxied UDP flow (by local port and family): its proxy, owner and the app's own address
 // (any out pointer may be NULL). Adds the payload bytes sent / received and keeps the flow alive, in one lookup.
