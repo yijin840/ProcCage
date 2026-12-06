@@ -115,23 +115,23 @@ jobs:
           $tag = $env:GITHUB_REF_NAME
           $zip = "build\release\ProcCage-$tag-windows-amd64.zip"
           $sha = "build\release\SHA256SUMS.txt"
-          $notes = @"
-## ProcCage $tag
-
-轻量级、通用、免费开源的 Windows 应用代理辅助工具。依托本机已有 Clash 环境，将指定桌面应用独立切到另一个代理节点。
-
-### 主要特性
-- **透明接入、不改启动方式**：已运行应用连接后生效，支持扫描当前运行中的桌面应用以及直接拖入 `.exe` / `.lnk` 快捷方式。
-- **双环境独立、断线不回退**：兼容日常 Clash TUN 与系统代理双开，断开通道时保持受管应用阻断，同时保留本机 IPC。
-- **低侵入无残留**：免安装、不注册常驻服务；本地中继仅监听 `127.0.0.1` / `[::1]`，不弹出 Windows 防火墙公用/专用网络授权提示，不产生持久化防火墙规则；退出/崩溃自动解除管控。
-
-### 使用说明
-1. 下载下方 ``ProcCage-$tag-windows-amd64.zip`` 并解压到任意目录。
-2. 保持本机 Clash Verge Rev 运行，启动 ``ProcCage.exe``。
-3. 选择专用节点 → 添加应用 → 点击「连接通道」（按需确认一次 UAC）即可使用。
-
-详见仓库 [README.md](https://github.com/yijin840/ProcCage/blob/$tag/README.md) 与 [CHANGELOG.md](https://github.com/yijin840/ProcCage/blob/$tag/CHANGELOG.md)。
-"@
+          $notes = @(
+            "## ProcCage $tag",
+            "",
+            "轻量级、通用、免费开源的 Windows 应用代理辅助工具。依托本机已有 Clash 环境，将指定桌面应用独立切到另一个代理节点。",
+            "",
+            "### 主要特性",
+            "- **透明接入、不改启动方式**：已运行应用连接后生效，支持扫描当前运行中的桌面应用以及直接拖入 .exe / .lnk 快捷方式。",
+            "- **双环境独立、断线不回退**：兼容日常 Clash TUN 与系统代理双开，断开通道时保持受管应用阻断，同时保留本机 IPC。",
+            "- **低侵入无残留**：免安装、不注册常驻服务；本地中继仅监听 127.0.0.1 / [::1]，不弹出 Windows 防火墙公用/专用网络授权提示，不产生持久化防火墙规则；退出/崩溃自动解除管控。",
+            "",
+            "### 使用说明",
+            "1. 下载下方 ProcCage-$tag-windows-amd64.zip 并解压到任意目录。",
+            "2. 保持本机 Clash Verge Rev 运行，启动 ProcCage.exe。",
+            "3. 选择专用节点 -> 添加应用 -> 点击「连接通道」（按需确认一次 UAC）即可使用。",
+            "",
+            "详见仓库 README.md 与 CHANGELOG.md。"
+          ) -join "`n"
           $notesFile = "$env:RUNNER_TEMP\release-notes.md"
           $notes | Set-Content -Encoding utf8 $notesFile
           gh release create $tag $zip $sha --title "ProcCage $tag" --notes-file $notesFile
