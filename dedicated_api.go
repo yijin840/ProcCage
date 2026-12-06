@@ -32,6 +32,10 @@ func (a *App) GetRememberedDedicatedNode() string {
 // switch while any configured executable is running; application launch and
 // WFP integration remain separate gates.
 func (a *App) StartDedicatedNode(name string) (DedicatedStatus, error) {
+	return a.startDedicatedNode(name, true, "")
+}
+
+func (a *App) startDedicatedNode(name string, explicitlySelected bool, expectedID string) (DedicatedStatus, error) {
 	a.launchMu.Lock()
 	defer a.launchMu.Unlock()
 	a.dedicatedMu.Lock()
@@ -41,9 +45,25 @@ func (a *App) StartDedicatedNode(name string) (DedicatedStatus, error) {
 	}
 	a.mu.Lock()
 	broken := a.configBroken
+	boundSubscription := a.cfg.SubscriptionID
 	a.mu.Unlock()
 	if broken {
 		return DedicatedStatus{}, fmt.Errorf("配置异常，拒绝启动专用核心")
+	}
+	base, err := os.UserConfigDir()
+	if err != nil {
+		return DedicatedStatus{}, fmt.Errorf("无法读取 Clash 订阅信息")
+	}
+	dir := filepath.Join(base, "io.github.clash-verge-rev.clash-verge-rev")
+	subscriptionID, err := mihomo.SubscriptionID(dir)
+	if err != nil {
+		return DedicatedStatus{}, err
+	}
+	if expectedID != "" && expectedID != subscriptionID {
+		return DedicatedStatus{}, fmt.Errorf("订阅已变化，请重新选择节点")
+	}
+	if !explicitlySelected && (boundSubscription == "" || boundSubscription != subscriptionID) {
+		return DedicatedStatus{}, fmt.Errorf("订阅来源已变化或尚未确认，请重新选择节点")
 	}
 	previousPort := a.preferredPort
 	if previousPort == 0 {
@@ -57,18 +77,14 @@ func (a *App) StartDedicatedNode(name string) (DedicatedStatus, error) {
 	a.mu.Lock()
 	core := a.cfg.CorePath
 	a.mu.Unlock()
-	var err error
+	var locateErr error
 	if core == "" {
-		core, err = mihomo.LocateVergeCore()
+		core, locateErr = mihomo.LocateVergeCore()
 	}
-	if err != nil {
-		return DedicatedStatus{}, err
+	if locateErr != nil {
+		return DedicatedStatus{}, locateErr
 	}
-	base, err := os.UserConfigDir()
-	if err != nil {
-		return DedicatedStatus{}, err
-	}
-	source, err := os.ReadFile(filepath.Join(base, "io.github.clash-verge-rev.clash-verge-rev", "clash-verge.yaml"))
+	source, err := os.ReadFile(filepath.Join(dir, "clash-verge.yaml"))
 	if err != nil {
 		return DedicatedStatus{}, fmt.Errorf("无法读取节点来源")
 	}
@@ -109,9 +125,16 @@ func (a *App) StartDedicatedNode(name string) (DedicatedStatus, error) {
 		}
 		if e == nil && owned {
 			if e == nil {
+				currentID, idErr := mihomo.SubscriptionID(dir)
+				if idErr != nil || currentID != subscriptionID {
+					_ = a.dedicated.Stop()
+					return DedicatedStatus{}, fmt.Errorf("订阅在连接期间发生变化，请重新选择节点")
+				}
 				a.mu.Lock()
 				oldNode, oldIface, oldPort := a.cfg.DedicatedNode, a.cfg.DedicatedInterface, a.cfg.DedicatedPort
+				oldSubscription := a.cfg.SubscriptionID
 				a.cfg.DedicatedNode = name
+				a.cfg.SubscriptionID = subscriptionID
 				a.cfg.DedicatedInterface = iface
 				a.cfg.DedicatedPort = port
 				e = a.store.Save(a.cfg)
@@ -119,6 +142,7 @@ func (a *App) StartDedicatedNode(name string) (DedicatedStatus, error) {
 					a.cfg.DedicatedNode = oldNode
 					a.cfg.DedicatedInterface = oldIface
 					a.cfg.DedicatedPort = oldPort
+					a.cfg.SubscriptionID = oldSubscription
 				}
 				a.mu.Unlock()
 				if e == nil {

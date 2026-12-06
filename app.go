@@ -210,8 +210,11 @@ type App struct {
 	// gateOpen is the relay gate position last applied by reconcile. Tracking it
 	// is what lets a healthy periodic refresh leave live connections alone:
 	// pause/resume only runs on a transition, never on every tick.
-	gateOpen      bool
-	clashFailures int
+	gateOpen               bool
+	clashFailures          int
+	subscriptionFailures   int
+	nodeListSubscriptionID string
+	subscriptionLookup     func() (string, error)
 	// icons extracts real executable icons for the app list, with its own cache.
 	icons *icons.Library
 }
