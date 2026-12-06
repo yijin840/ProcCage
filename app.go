@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
@@ -74,6 +75,8 @@ type AppView struct {
 // metadata query is not a protection failure, and a successful one is not a
 // protection success.
 type EgressView struct {
+	Baseline  string `json:"baseline"`
+	Changed   bool   `json:"changed"`
 	Status    string `json:"status"`
 	IP        string `json:"ip"`
 	Region    string `json:"region"`
@@ -96,15 +99,16 @@ type EgressView struct {
 
 // ViewState 是前端唯一的状态来源
 type ViewState struct {
-	ActiveNode    string             `json:"activeNode"`
-	CorePath      string             `json:"corePath"`
-	EgressService string             `json:"egressService"`
-	Guard         channel.GuardState `json:"guard"`
-	GuardText     string             `json:"guardText"`
-	ChannelState  channel.State      `json:"channelState"`
-	ChannelTitle  string             `json:"channelTitle"`
-	ChannelDetail string             `json:"channelDetail"`
-	NeedsScript   bool               `json:"needsScript"`
+	ChannelStopped bool               `json:"channelStopped"`
+	ActiveNode     string             `json:"activeNode"`
+	CorePath       string             `json:"corePath"`
+	EgressService  string             `json:"egressService"`
+	Guard          channel.GuardState `json:"guard"`
+	GuardText      string             `json:"guardText"`
+	ChannelState   channel.State      `json:"channelState"`
+	ChannelTitle   string             `json:"channelTitle"`
+	ChannelDetail  string             `json:"channelDetail"`
+	NeedsScript    bool               `json:"needsScript"`
 	// Issues is the ordered problem list. The first entry is the headline and
 	// the rest are named beneath it, so a conflict and a missing entry appearing
 	// together cannot produce a title that contradicts the body.
@@ -151,26 +155,28 @@ type ViewState struct {
 
 // App 是绑定到前端的后端对象
 type App struct {
-	ctx           context.Context
-	mu            sync.Mutex
-	applyMu       sync.Mutex
-	refreshMu     sync.Mutex
-	egressMu      sync.Mutex
-	launchMu      sync.Mutex
-	dedicatedMu   sync.Mutex
-	dedicated     mihomo.DedicatedCore
-	dedicatedPort int
-	dedicatedNode string
-	cfgDir        string
-	binDir        string
-	store         *config.Store
-	cfg           *config.AppConfig
-	relay         *relay.Relay
-	launcher      *launcher.Launcher
-	firewall      guardFirewall
-	tray          *tray.Tray
-	state         ViewState
-	lastIP        string
+	ctx            context.Context
+	mu             sync.Mutex
+	applyMu        sync.Mutex
+	refreshMu      sync.Mutex
+	egressMu       sync.Mutex
+	launchMu       sync.Mutex
+	dedicatedMu    sync.Mutex
+	dedicated      mihomo.DedicatedCore
+	dedicatedPort  int
+	preferredPort  int
+	channelStopped bool
+	dedicatedNode  string
+	cfgDir         string
+	binDir         string
+	store          *config.Store
+	cfg            *config.AppConfig
+	relay          *relay.Relay
+	launcher       *launcher.Launcher
+	firewall       guardFirewall
+	tray           *tray.Tray
+	state          ViewState
+	lastIP         string
 
 	driftLatched bool
 	// relayUpstream records the port the running relay dials, so egress samples
@@ -217,6 +223,10 @@ func NewApp() *App {
 	}
 	base := filepath.Dir(exe)
 	cfgDir := filepath.Join(base, "data")
+	if scope := os.Getenv("PROCCAGE_TEST_INSTANCE"); scope != "" {
+		sum := sha256.Sum256([]byte(scope))
+		cfgDir = filepath.Join(os.TempDir(), fmt.Sprintf("ProcCage-test-%x", sum[:8]))
+	}
 	binDir := filepath.Join(base, "bin")
 	_ = os.MkdirAll(cfgDir, 0o755)
 	_ = os.MkdirAll(binDir, 0o755)
@@ -606,15 +616,35 @@ func (a *App) pollLoop() {
 }
 
 func (a *App) egressInfoLoop() {
-	a.updateEgressInfo()
-	ticker := time.NewTicker(5 * time.Minute)
-	defer ticker.Stop()
+	delay := 5 * time.Minute
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
 	for {
 		select {
 		case <-a.stopCh:
 			return
-		case <-ticker.C:
-			a.updateEgressInfo()
+		case <-timer.C:
+			a.dedicatedMu.Lock()
+			running, _ := a.dedicated.ProcessState()
+			port := a.dedicatedPort
+			a.dedicatedMu.Unlock()
+			if running && port != 0 {
+				a.updateEgressInfo()
+				a.mu.Lock()
+				failed := a.state.Egress.Status == "failed"
+				a.mu.Unlock()
+				if failed {
+					delay *= 2
+					if delay > 20*time.Minute {
+						delay = 20 * time.Minute
+					}
+				} else {
+					delay = 5 * time.Minute
+				}
+			} else {
+				delay = 5 * time.Minute
+			}
+			timer.Reset(delay)
 		}
 	}
 }
@@ -677,6 +707,10 @@ func (a *App) updateEgressInfo() {
 	eg.Status = "success"
 	eg.VerifyError = ""
 	eg.IP = info.IP
+	if eg.Baseline == "" {
+		eg.Baseline = info.IP
+	}
+	eg.Changed = eg.Baseline != info.IP
 	eg.Region = info.Region
 	eg.City = info.City
 	eg.Country = info.Country

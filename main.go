@@ -1,7 +1,10 @@
 package main
 
 import (
+	"crypto/sha256"
 	"embed"
+	"fmt"
+	"os"
 
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
@@ -14,6 +17,11 @@ var assets embed.FS
 
 func main() {
 	app := NewApp()
+	instanceID := "ProcCage-v1-a498a10b"
+	if scope := os.Getenv("PROCCAGE_TEST_INSTANCE"); scope != "" {
+		sum := sha256.Sum256([]byte(scope))
+		instanceID += fmt.Sprintf("-test-%x", sum[:8])
+	}
 
 	err := wails.Run(&options.App{
 		Title: "ProcCage",
@@ -22,9 +30,9 @@ func main() {
 		// footer), so there is no large blank area to compensate for and no
 		// nested scrollbar.
 		Width:     360,
-		Height:    560,
+		Height:    480,
 		MinWidth:  340,
-		MinHeight: 480,
+		MinHeight: 420,
 		Frameless: true,
 		// AlwaysOnTop was removed: a security tool that floats above every
 		// window is intrusive during normal work, and the tray already gives a
@@ -37,7 +45,7 @@ func main() {
 		},
 		OnStartup: app.startup,
 		SingleInstanceLock: &options.SingleInstanceLock{
-			UniqueId:               "ProcCage-v1-a498a10b",
+			UniqueId:               instanceID,
 			OnSecondInstanceLaunch: func(options.SecondInstanceData) { app.showWindow() },
 		},
 		Bind: []interface{}{

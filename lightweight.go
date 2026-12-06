@@ -54,6 +54,7 @@ func (a *App) refreshDedicated() {
 	}
 	running, _ := a.dedicated.ProcessState()
 	port, node := a.dedicatedPort, a.dedicatedNode
+	stopped := a.channelStopped
 	owned := false
 	if running && port != 0 {
 		owned, _ = a.dedicated.OwnsListener(uint16(port))
@@ -79,6 +80,7 @@ func (a *App) refreshDedicated() {
 	a.state.EgressService = cfg.EgressService
 	a.state.NodePort = port
 	a.state.ChannelReady = ready
+	a.state.ChannelStopped = stopped
 	a.state.EngineAlive = running
 	a.state.NeedsScript = false
 	a.state.Issues = nil
@@ -89,6 +91,8 @@ func (a *App) refreshDedicated() {
 		a.state.GuardText = "Clash 未运行或连接不可用"
 	case cfg.DedicatedNode == "":
 		a.state.GuardText = "未选择节点"
+	case stopped:
+		a.state.GuardText = "专用通道已断开"
 	case ready && node == cfg.DedicatedNode:
 		a.state.Guard = channel.GuardActive
 		a.state.GuardText = "专用通道已启动"
@@ -176,6 +180,7 @@ func (a *App) OpenLogDir() {
 func (a *App) ApplyNode() (ViewState, error) {
 	a.mu.Lock()
 	name := a.pendingNode
+	previousNode := a.cfg.DedicatedNode
 	clashPort := a.cfg.ClashPort
 	a.verifySeq.Add(1)
 	a.state.Egress.Stale = a.state.Egress.IP != ""
@@ -188,11 +193,20 @@ func (a *App) ApplyNode() (ViewState, error) {
 	if ok, _ := control.ClashAlive(clashPort); !ok {
 		return a.GetState(), fmt.Errorf("Clash 连接不可用")
 	}
-	_, err := a.StartDedicatedNode(name)
+	result, err := a.StartDedicatedNode(name)
 	a.mu.Lock()
 	if err != nil {
 		a.state.NodeError = err.Error()
 	} else {
+		if previousNode != name {
+			a.state.Egress.Baseline = ""
+			a.state.Egress.Changed = false
+			a.state.Egress.IP = ""
+			a.state.Egress.Stale = false
+		}
+		if result.PortChanged {
+			a.state.LastError = "专用端口已变更，已打开的应用需要重新启动才能使用新通道"
+		}
 		a.pendingNode = ""
 		a.state.NodePending = ""
 		a.state.NodeError = ""
@@ -203,6 +217,49 @@ func (a *App) ApplyNode() (ViewState, error) {
 		go a.updateEgressInfo()
 	}
 	return a.GetState(), err
+}
+
+// DisconnectChannel stops only our core and retains the port for reconnection.
+func (a *App) DisconnectChannel() (ViewState, error) {
+	a.mu.Lock()
+	a.verifySeq.Add(1)
+	a.state.Egress.Stale = a.state.Egress.IP != ""
+	a.state.Egress.Status = "stale"
+	a.mu.Unlock()
+	if err := a.StopDedicatedNode(); err != nil {
+		return a.GetState(), err
+	}
+	a.dedicatedMu.Lock()
+	a.channelStopped = true
+	a.dedicatedMu.Unlock()
+	a.refresh()
+	return a.GetState(), nil
+}
+
+func (a *App) ConnectChannel() (ViewState, error) {
+	a.mu.Lock()
+	node := a.cfg.DedicatedNode
+	port := a.cfg.ClashPort
+	a.mu.Unlock()
+	if node == "" {
+		return a.GetState(), fmt.Errorf("请先选择节点")
+	}
+	if alive, _ := control.ClashAlive(port); !alive {
+		return a.GetState(), fmt.Errorf("Clash 连接不可用")
+	}
+	status, err := a.StartDedicatedNode(node)
+	if err != nil {
+		a.refresh()
+		return a.GetState(), err
+	}
+	if status.PortChanged {
+		a.mu.Lock()
+		a.state.LastError = "专用端口已变更，已打开的应用需要重新启动才能使用新通道"
+		a.mu.Unlock()
+	}
+	a.refresh()
+	go a.updateEgressInfo()
+	return a.GetState(), nil
 }
 
 func (a *App) LaunchApp(name string) (ViewState, error) {

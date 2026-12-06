@@ -13,6 +13,7 @@ import (
 // DedicatedStatus reports independent core facts only. It must never be
 // presented as evidence that an application or its DNS is protected.
 type DedicatedStatus struct {
+	PortChanged    bool   `json:"portChanged"`
 	Node           string `json:"node"`
 	Port           int    `json:"port"`
 	ProcessRunning bool   `json:"processRunning"`
@@ -44,7 +45,10 @@ func (a *App) StartDedicatedNode(name string) (DedicatedStatus, error) {
 	if broken {
 		return DedicatedStatus{}, fmt.Errorf("配置异常，拒绝启动专用核心")
 	}
-	previousPort := a.dedicatedPort
+	previousPort := a.preferredPort
+	if previousPort == 0 {
+		previousPort = a.dedicatedPort
+	}
 	if err := a.dedicated.Stop(); err != nil {
 		return DedicatedStatus{}, fmt.Errorf("停止旧专用核心失败: %w", err)
 	}
@@ -74,15 +78,19 @@ func (a *App) StartDedicatedNode(name string) (DedicatedStatus, error) {
 	}
 	var lastErr error
 	for _, iface := range interfaces {
-		listener, e := net.Listen("tcp4", "127.0.0.1:0")
+		address := "127.0.0.1:0"
+		if previousPort != 0 {
+			address = fmt.Sprintf("127.0.0.1:%d", previousPort)
+		}
+		listener, e := net.Listen("tcp4", address)
+		if e != nil && previousPort != 0 {
+			listener, e = net.Listen("tcp4", "127.0.0.1:0")
+		}
 		if e != nil {
 			return DedicatedStatus{}, e
 		}
 		port := listener.Addr().(*net.TCPAddr).Port
 		listener.Close()
-		if previousPort != 0 {
-			port = previousPort
-		}
 		if e = a.dedicated.Start(core, source, name, port, iface); e != nil {
 			lastErr = e
 			continue
@@ -115,10 +123,12 @@ func (a *App) StartDedicatedNode(name string) (DedicatedStatus, error) {
 				a.mu.Unlock()
 				if e == nil {
 					a.dedicatedPort = port
+					a.preferredPort = port
 					a.dedicatedNode = name
+					a.channelStopped = false
 					_, pid := a.dedicated.ProcessState()
 					a.logRuntime("专用核心已启动 pid=%d port=%d", pid, port)
-					return DedicatedStatus{Node: name, Port: port, ProcessRunning: true, ListenerOwned: true}, nil
+					return DedicatedStatus{Node: name, Port: port, PortChanged: previousPort != 0 && previousPort != port, ProcessRunning: true, ListenerOwned: true}, nil
 				}
 			}
 		}
