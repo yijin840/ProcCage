@@ -50,8 +50,8 @@ func (a *App) readManagedGroup() (*mihomo.Group, error) {
 	return mihomo.ManagedGroup(cfg)
 }
 
-// ToggleApp enables or disables an application. Disabling removes its guard
-// rules on the next reconcile, so a disabled app is never silently protected.
+// ToggleApp enables or disables an application and immediately applies or
+// revokes its transparent proxy rules without restarting the application.
 func (a *App) ToggleApp(name string, enabled bool) ViewState {
 	a.launchMu.Lock()
 	defer a.launchMu.Unlock()
@@ -64,31 +64,54 @@ func (a *App) ToggleApp(name string, enabled bool) ViewState {
 	}
 	if err := a.store.Save(a.cfg); err != nil {
 		a.state.LastError = "保存配置失败: " + err.Error()
+		a.mu.Unlock()
+		return a.GetState()
 	}
+	a.state.LastError = ""
 	a.mu.Unlock()
+	if _, err := a.syncTransparent(enabled); err != nil && enabled {
+		a.setError(err.Error())
+	}
 	a.refresh()
 	return a.GetState()
 }
 
-// AddApp 添加应用（含目录扫描）。It only stores configuration; it never
-// starts the application, which the UI states explicitly.
-// AddApp adds an application and saves its configuration.
-//
-// It only writes configuration. It does not start the application, does not
-// attach to a running instance, and does not install a block for a process it
-// did not launch - adding an app that is already running would otherwise cut its
-// network the moment the rules were reconciled, which is a side effect nobody
-// asked for. The rule set is applied on the next reconcile, and only for paths
-// this application owns.
+// AddAppFromPath adds an application from a dropped or picked .exe or .lnk path.
+func (a *App) AddAppFromPath(path string) ViewState {
+	return a.AddApp("", path, true)
+}
+
+// AddApp adds an application, saves configuration, and immediately activates
+// transparent proxying (requesting UAC on demand if not yet elevated).
 func (a *App) AddApp(name, exePath string, scanDir bool) ViewState {
-	if _, err := os.Stat(exePath); err != nil {
-		a.setError("应用路径不存在: " + err.Error())
+	exePath = strings.TrimSpace(exePath)
+	if exePath == "" {
+		a.setError("请选择有效的应用程序路径")
 		return a.GetState()
 	}
+	if strings.EqualFold(filepath.Ext(exePath), ".lnk") {
+		resolved, err := discovery.ResolveShortcutTarget(exePath)
+		if err != nil {
+			a.setError(err.Error())
+			return a.GetState()
+		}
+		if strings.TrimSpace(name) == "" {
+			name = strings.TrimSuffix(filepath.Base(exePath), filepath.Ext(exePath))
+		}
+		exePath = resolved
+	}
+	if !strings.EqualFold(filepath.Ext(exePath), ".exe") {
+		a.setError("仅支持添加 .exe 程序或指向 .exe 的 .lnk 快捷方式")
+		return a.GetState()
+	}
+	info, err := os.Stat(exePath)
+	if err != nil || info.IsDir() {
+		a.setError("应用路径不存在或不是可执行文件")
+		return a.GetState()
+	}
+	exePath = filepath.Clean(exePath)
 
-	// PC-09: a shared interpreter cannot be managed as an application. Blocking
-	// node.exe or python.exe by path would affect every program that uses it,
-	// and there is no way to attribute that block to one application.
+	// PC-09: a shared interpreter cannot be managed as an application.
 	if engine.IsSharedTool(exePath) {
 		a.setError(fmt.Sprintf("%s 是共享工具（可能被多个程序使用），不能作为受管应用添加。请选择该程序自己的可执行文件。", filepath.Base(exePath)))
 		return a.GetState()
@@ -96,18 +119,26 @@ func (a *App) AddApp(name, exePath string, scanDir bool) ViewState {
 
 	name = strings.TrimSpace(name)
 	family := discovery.PackageFamily(exePath)
-	if found, ok := discovery.Classify(exePath); ok && found.PackageFamily != "" {
-		exePath, name, family = found.ExePath, found.Name, found.PackageFamily
+	if found, ok := discovery.Classify(exePath); ok {
+		if found.PackageFamily != "" {
+			exePath, name, family = found.ExePath, found.Name, found.PackageFamily
+		} else if name == "" {
+			name = found.Name
+		}
+		if found.ScanDir {
+			scanDir = true
+		}
 	}
 	if name == "" {
 		name = strings.TrimSuffix(filepath.Base(exePath), filepath.Ext(exePath))
 	}
-	procs := []string{filepath.Base(exePath)}
-	if scanDir {
-		procs = engine.ScanProcesses(exePath, 3)
-	}
+	// Always scan the application's own directory (excluding shared tools) so
+	// dedicated helper processes (such as Antigravity language_server.exe or
+	// Codex resources\codex.exe) are covered by full path automatically.
+	scanDir = true
+	procs := engine.ScanProcesses(exePath, 3)
+
 	a.mu.Lock()
-	// A duplicate path would produce a second row managing the same files.
 	for _, existing := range a.cfg.Apps {
 		existingFamily := existing.PackageFamily
 		if existingFamily == "" {
@@ -129,22 +160,20 @@ func (a *App) AddApp(name, exePath string, scanDir bool) ViewState {
 	})
 	if err := a.store.Save(a.cfg); err != nil {
 		a.state.LastError = "保存配置失败: " + err.Error()
+		a.mu.Unlock()
+		return a.GetState()
 	}
+	a.state.LastError = ""
 	a.mu.Unlock()
+	if _, err := a.syncTransparent(true); err != nil {
+		a.setError(err.Error())
+	}
 	a.refresh()
 	return a.GetState()
 }
 
-// RemoveApp removes an application. If it is hosted, its processes are stopped
-// first so the removal cannot leave a running process behind a rule set that no
-// longer covers it.
-// RemoveApp removes an application.
-//
-// If it is hosted, ProcCage asks it to close and waits. It does not force-kill:
-// the process is a user's editor or browser, and terminating it destroys work
-// ProcCage did not create. When the process does not exit, the removal is
-// refused and the configuration stays, because dropping the entry while the
-// process runs would delete the very rules that keep it from escaping.
+// RemoveApp removes an application and immediately revokes its transparent
+// proxy rules without closing or disturbing the running application.
 func (a *App) RemoveApp(name string) (ViewState, error) {
 	a.launchMu.Lock()
 	defer a.launchMu.Unlock()
@@ -159,8 +188,14 @@ func (a *App) RemoveApp(name string) (ViewState, error) {
 	a.cfg.Apps = out
 	if err := a.store.Save(a.cfg); err != nil {
 		a.state.LastError = "保存配置失败: " + err.Error()
+		a.mu.Unlock()
+		return a.GetState(), err
 	}
+	a.state.LastError = ""
 	a.mu.Unlock()
+	if _, err := a.syncTransparent(false); err != nil {
+		a.setError(err.Error())
+	}
 	a.refresh()
 	return a.GetState(), nil
 }
@@ -190,11 +225,11 @@ func (a *App) gracefulStop(proc *launcher.Process) bool {
 	return engine.WaitForExit(uint32(pid), gracefulStopTimeout)
 }
 
-// PickExe 使用原生文件对话框，返回真实绝对路径。
+// PickExe 使用原生文件对话框，返回真实绝对路径（支持 .exe 与 .lnk 快捷方式）。
 func (a *App) PickExe() (string, error) {
 	return runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{
-		Title:   "选择应用程序",
-		Filters: []runtime.FileFilter{{DisplayName: "应用程序 (*.exe)", Pattern: "*.exe"}},
+		Title:   "选择应用程序或快捷方式",
+		Filters: []runtime.FileFilter{{DisplayName: "应用程序与快捷方式 (*.exe;*.lnk)", Pattern: "*.exe;*.lnk"}},
 	})
 }
 

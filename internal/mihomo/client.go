@@ -29,6 +29,9 @@ type LocalConfig struct {
 	Controller string `yaml:"external-controller"`
 	Pipe       string `yaml:"external-controller-pipe"`
 	Secret     string `yaml:"secret"`
+	MixedPort  int    `yaml:"mixed-port"`
+	Port       int    `yaml:"port"`
+	SocksPort  int    `yaml:"socks-port"`
 
 	// Manual marks a controller the user typed in because automatic discovery
 	// did not find one. Only then are Controller/Secret taken as authoritative
@@ -37,6 +40,21 @@ type LocalConfig struct {
 	// SourceDir is the local Verge data directory. It is used for a read-only
 	// static-node fallback when a service-owned pipe cannot be verified.
 	SourceDir string `yaml:"-"`
+}
+
+// ProxyPort returns the daily Clash proxy listener port configured in Verge,
+// strictly separate from the controller API address.
+func (c LocalConfig) ProxyPort() int {
+	if c.MixedPort > 0 && c.MixedPort <= 65535 {
+		return c.MixedPort
+	}
+	if c.Port > 0 && c.Port <= 65535 {
+		return c.Port
+	}
+	if c.SocksPort > 0 && c.SocksPort <= 65535 {
+		return c.SocksPort
+	}
+	return 0
 }
 
 // Resolve builds the controller config to use. In automatic mode it reads the

@@ -6,6 +6,10 @@ export function AddApp(arg1, arg2, arg3) {
   return window['go']['main']['App']['AddApp'](arg1, arg2, arg3);
 }
 
+export function AddAppFromPath(arg1) {
+  return window['go']['main']['App']['AddAppFromPath'](arg1);
+}
+
 export function ApplyNode() {
   return window['go']['main']['App']['ApplyNode']();
 }
@@ -36,6 +40,10 @@ export function DisconnectChannel() {
 
 export function DiscoveredApps() {
   return window['go']['main']['App']['DiscoveredApps']();
+}
+
+export function EnableTransparentProxy() {
+  return window['go']['main']['App']['EnableTransparentProxy']();
 }
 
 export function ExtensionScript() {

@@ -5,6 +5,8 @@ import {mihomo} from '../models';
 
 export function AddApp(arg1:string,arg2:string,arg3:boolean):Promise<main.ViewState>;
 
+export function AddAppFromPath(arg1:string):Promise<main.ViewState>;
+
 export function ApplyNode():Promise<main.ViewState>;
 
 export function AvailableDedicatedNodes():Promise<Array<mihomo.Node>>;
@@ -20,6 +22,8 @@ export function ConnectChannel():Promise<main.ViewState>;
 export function DisconnectChannel():Promise<main.ViewState>;
 
 export function DiscoveredApps():Promise<Array<main.AppView>>;
+
+export function EnableTransparentProxy():Promise<main.ViewState>;
 
 export function ExtensionScript():Promise<string>;
 

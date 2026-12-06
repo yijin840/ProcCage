@@ -87,7 +87,11 @@ func GuardPaths(app config.App, maxDepth int) []string {
 	}
 
 	var helpers []string
-	for _, name := range app.Processes {
+	procNames := append([]string(nil), app.Processes...)
+	if app.ScanDir && app.ExePath != "" {
+		procNames = append(procNames, ScanProcesses(app.ExePath, maxDepth)...)
+	}
+	for _, name := range procNames {
 		name = strings.TrimSpace(name)
 		if name == "" {
 			continue

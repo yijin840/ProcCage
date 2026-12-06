@@ -163,6 +163,9 @@ export namespace main {
 	    systemProxy: boolean;
 	    engineAlive: boolean;
 	    guardRules: number;
+	    proxyActive: boolean;
+	    proxyNeedsAuth: boolean;
+	    proxyError: string;
 	    apps: AppView[];
 	    egress: EgressView;
 	    lastError: string;
@@ -205,6 +208,9 @@ export namespace main {
 	        this.systemProxy = source["systemProxy"];
 	        this.engineAlive = source["engineAlive"];
 	        this.guardRules = source["guardRules"];
+	        this.proxyActive = source["proxyActive"];
+	        this.proxyNeedsAuth = source["proxyNeedsAuth"];
+	        this.proxyError = source["proxyError"];
 	        this.apps = this.convertValues(source["apps"], AppView);
 	        this.egress = this.convertValues(source["egress"], EgressView);
 	        this.lastError = source["lastError"];
