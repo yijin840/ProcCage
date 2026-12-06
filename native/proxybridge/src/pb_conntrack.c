@@ -101,6 +101,68 @@ void add_connection_v6(UINT16 src_port, BOOL is_udp, const UINT8 src_ip6[16], co
     ReleaseSRWLockExclusive(&lock);
 }
 
+void set_connection_iface(UINT16 src_port, BOOL is_udp, BOOL is_ipv6, UINT32 if_idx, UINT32 sub_if_idx)
+{
+    AcquireSRWLockExclusive(&lock);
+    int hash = src_port % CONNECTION_HASH_SIZE;
+    CONNECTION_INFO *conn = connection_hash_table[hash];
+    while (conn != NULL) {
+        if (conn->src_port == src_port && conn->is_udp == is_udp && conn->is_ipv6 == is_ipv6) {
+            conn->if_idx = if_idx;
+            conn->sub_if_idx = sub_if_idx;
+            break;
+        }
+        conn = conn->next;
+    }
+    ReleaseSRWLockExclusive(&lock);
+}
+
+BOOL get_connection_reply_v4(UINT16 src_port, BOOL is_udp, UINT32 *src_ip, UINT32 *dest_ip, UINT16 *dest_port, UINT32 *if_idx, UINT32 *sub_if_idx)
+{
+    BOOL found = FALSE;
+    AcquireSRWLockShared(&lock);
+    int hash = src_port % CONNECTION_HASH_SIZE;
+    CONNECTION_INFO *conn = connection_hash_table[hash];
+    while (conn != NULL) {
+        if (conn->src_port == src_port && conn->is_udp == is_udp && !conn->is_ipv6) {
+            if (src_ip != NULL) *src_ip = conn->src_ip;
+            if (dest_ip != NULL) *dest_ip = conn->orig_dest_ip;
+            if (dest_port != NULL) *dest_port = conn->orig_dest_port;
+            if (if_idx != NULL) *if_idx = conn->if_idx;
+            if (sub_if_idx != NULL) *sub_if_idx = conn->sub_if_idx;
+            InterlockedExchange64((LONGLONG volatile*)&conn->last_activity, (LONGLONG)GetTickCount64());
+            found = TRUE;
+            break;
+        }
+        conn = conn->next;
+    }
+    ReleaseSRWLockShared(&lock);
+    return found;
+}
+
+BOOL get_connection_reply_v6(UINT16 src_port, BOOL is_udp, UINT8 src_ip6[16], UINT8 dest_ip6[16], UINT16 *dest_port, UINT32 *if_idx, UINT32 *sub_if_idx)
+{
+    BOOL found = FALSE;
+    AcquireSRWLockShared(&lock);
+    int hash = src_port % CONNECTION_HASH_SIZE;
+    CONNECTION_INFO *conn = connection_hash_table[hash];
+    while (conn != NULL) {
+        if (conn->src_port == src_port && conn->is_udp == is_udp && conn->is_ipv6) {
+            if (src_ip6 != NULL) memcpy(src_ip6, conn->src_ip6, 16);
+            if (dest_ip6 != NULL) memcpy(dest_ip6, conn->orig_dest_ip6, 16);
+            if (dest_port != NULL) *dest_port = conn->orig_dest_port;
+            if (if_idx != NULL) *if_idx = conn->if_idx;
+            if (sub_if_idx != NULL) *sub_if_idx = conn->sub_if_idx;
+            InterlockedExchange64((LONGLONG volatile*)&conn->last_activity, (LONGLONG)GetTickCount64());
+            found = TRUE;
+            break;
+        }
+        conn = conn->next;
+    }
+    ReleaseSRWLockShared(&lock);
+    return found;
+}
+
 BOOL get_connection_full_v6(UINT16 src_port, BOOL is_udp, UINT8 dest_ip6[16], UINT16 *dest_port, UINT32 *proxy_config_id)
 {
     return get_connection_full_v6_x(src_port, is_udp, dest_ip6, dest_port, proxy_config_id, NULL, NULL, 0);

@@ -124,6 +124,8 @@ static BOOL assoc_open(const PROXY_CONFIG *cfg, UDP_ASSOC *a)
     SOCKET u = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     struct sockaddr_in la = {0}; int ll = sizeof(la);
     la.sin_family = AF_INET;
+    if (((ntohl(a->relay.sin_addr.s_addr) >> 24) & 0xFF) == 127)
+        la.sin_addr.s_addr = htonl(INADDR_LOOPBACK); // loopback-only when talking to local SOCKS5 proxy
     if (u == INVALID_SOCKET || bind(u, (struct sockaddr *)&la, sizeof(la)) || getsockname(u, (struct sockaddr *)&la, &ll))
     {
         if (u != INVALID_SOCKET) closesocket(u);
@@ -295,13 +297,13 @@ static void to_app(UDP_SESSION *s, UINT8 *buf, int n)
     if (s->v6)
     {
         struct sockaddr_in6 t = {0};
-        t.sin6_family = AF_INET6; memcpy(&t.sin6_addr, s->app_ip, 16); t.sin6_port = htons(s->port);
+        t.sin6_family = AF_INET6; t.sin6_addr = in6addr_loopback; t.sin6_port = htons(s->port);
         sendto(udp_relay_socket6, (char *)buf, n, 0, (struct sockaddr *)&t, sizeof(t));
     }
     else
     {
         struct sockaddr_in t = {0};
-        t.sin_family = AF_INET; memcpy(&t.sin_addr, s->app_ip, 4); t.sin_port = htons(s->port);
+        t.sin_family = AF_INET; t.sin_addr.s_addr = htonl(INADDR_LOOPBACK); t.sin_port = htons(s->port);
         sendto(udp_relay_socket, (char *)buf, n, 0, (struct sockaddr *)&t, sizeof(t));
     }
 }
@@ -389,10 +391,11 @@ static SOCKET relay_socket(int family)
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&on, sizeof(on));
     configure_udp_socket(s, 262144, 0);
     ioctlsocket(s, FIONBIO, &nb);
-    // any address: WinDivert swaps the addresses of redirected datagrams, so they arrive at the machine's real address
+    // Loopback-only bind: WinDivert rewrites redirected datagrams to 127.0.0.1 / ::1
+    // and restores the app's real address + interface on reply, avoiding Windows Firewall prompts.
     struct sockaddr_in a4 = {0}; struct sockaddr_in6 a6 = {0};
-    a4.sin_family = AF_INET; a4.sin_port = htons(g_local_udp_relay_port);
-    a6.sin6_family = AF_INET6; a6.sin6_port = htons(g_local_udp_relay_port);
+    a4.sin_family = AF_INET; a4.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a4.sin_port = htons(g_local_udp_relay_port);
+    a6.sin6_family = AF_INET6; a6.sin6_addr = in6addr_loopback; a6.sin6_port = htons(g_local_udp_relay_port);
     if (bind(s, family == AF_INET ? (struct sockaddr *)&a4 : (struct sockaddr *)&a6,
              family == AF_INET ? sizeof(a4) : sizeof(a6)) == SOCKET_ERROR)
     {

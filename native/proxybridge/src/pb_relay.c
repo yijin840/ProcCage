@@ -2,21 +2,20 @@
 
 // Relay: the TCP relay server and per-connection worker threads (UDP: pb_udp.c).
 
-// The relay is reached by packets ProxyBridge turns around so they look like they come from the
-// ORIGINAL destination, so the legitimate peer address of an accepted connection is exactly the
-// tracked flow's original destination (or a loopback address for local-to-local flows). The flow
-// used to be looked up by the peer's source PORT alone, which is only safe while a firewall keeps
-// outsiders away from the relay port; now that the relay is reachable on every network profile
-// (needed for VPN adapters), another host must not be able to claim a tracked flow just by
-// connecting from a matching source port.
+// ProcCage: local relay binds strictly to loopback (127.0.0.1 / ::1) so Windows
+// Defender Firewall never prompts for Public/Private inbound access and no LAN
+// peer can ever reach the relay port. WinDivert rewrites redirected flows to
+// loopback on ingress and restores the original app address + interface on reply.
 static BOOL relay_peer_ok_v4(UINT32 peer, UINT32 orig_dest)
 {
-    return ((peer & 0xFF) == 127) || peer == orig_dest;
+    (void)orig_dest;
+    return (peer & 0xFF) == 127;
 }
 static BOOL relay_peer_ok_v6(const struct in6_addr *peer, const UINT8 orig_dest6[16])
 {
+    (void)orig_dest6;
     static const UINT8 lb6[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
-    return memcmp(peer, lb6, 16) == 0 || memcmp(peer, orig_dest6, 16) == 0;
+    return memcmp(peer, lb6, 16) == 0;
 }
 
 DWORD WINAPI local_proxy_server(LPVOID arg)
@@ -47,9 +46,8 @@ DWORD WINAPI local_proxy_server(LPVOID arg)
 
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);  // must be ANY: WinDivert swaps src/dst IPs for
-    addr.sin_port = htons(g_local_relay_port); // non-loopback traffic, so redirected SYNs arrive
-                                               // at the machine's real IP, not 127.0.0.1
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); // loopback-only: avoids Windows Firewall inbound prompts
+    addr.sin_port = htons(g_local_relay_port);
 
     if (bind(listen_sock, (struct sockaddr *)&addr, sizeof(addr)) == SOCKET_ERROR)
     {
@@ -78,7 +76,7 @@ DWORD WINAPI local_proxy_server(LPVOID arg)
         struct sockaddr_in6 addr6;
         memset(&addr6, 0, sizeof(addr6));
         addr6.sin6_family = AF_INET6;
-        addr6.sin6_addr = in6addr_any;   // same reason as IPv4: accept on any local address
+        addr6.sin6_addr = in6addr_loopback; // loopback-only: avoids Windows Firewall inbound prompts
         addr6.sin6_port = htons(g_local_relay_port);
         if (bind(listen_sock6, (struct sockaddr*)&addr6, sizeof(addr6)) == SOCKET_ERROR ||
             listen(listen_sock6, SOMAXCONN) == SOCKET_ERROR)
@@ -89,11 +87,11 @@ DWORD WINAPI local_proxy_server(LPVOID arg)
         }
         else
         {
-            log_message("Local proxy IPv6 listening on [::]:%d", g_local_relay_port);
+            log_message("Local proxy IPv6 listening on [::1]:%d", g_local_relay_port);
         }
     }
 
-    log_message("Local proxy listening on port %d", g_local_relay_port);
+    log_message("Local proxy listening on 127.0.0.1:%d", g_local_relay_port);
 
     while (running)
     {
