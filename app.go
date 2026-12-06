@@ -229,7 +229,6 @@ func NewApp() *App {
 	}
 	binDir := filepath.Join(base, "bin")
 	_ = os.MkdirAll(cfgDir, 0o755)
-	_ = os.MkdirAll(binDir, 0o755)
 
 	a := &App{
 		cfgDir:        cfgDir,

@@ -30,9 +30,9 @@ func main() {
 		// footer), so there is no large blank area to compensate for and no
 		// nested scrollbar.
 		Width:     360,
-		Height:    480,
+		Height:    380,
 		MinWidth:  340,
-		MinHeight: 420,
+		MinHeight: 360,
 		Frameless: true,
 		// AlwaysOnTop was removed: a security tool that floats above every
 		// window is intrusive during normal work, and the tray already gives a
