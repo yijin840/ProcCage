@@ -26,6 +26,14 @@ export function ConfigPath() {
   return window['go']['main']['App']['ConfigPath']();
 }
 
+export function ConnectChannel() {
+  return window['go']['main']['App']['ConnectChannel']();
+}
+
+export function DisconnectChannel() {
+  return window['go']['main']['App']['DisconnectChannel']();
+}
+
 export function DiscoveredApps() {
   return window['go']['main']['App']['DiscoveredApps']();
 }

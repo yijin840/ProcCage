@@ -3,7 +3,7 @@ import mark from './assets/mark.svg';
 import {
   GetState, RefreshEgress, GetNodeGroup, SelectNode, ApplyNode, AddApp,
   ScanPreview, RemoveApp, SetConfig, OpenConfigDir, OpenLogDir, Quit,
-  LaunchApp, StopApp, ToggleApp, DiscoveredApps, InspectResiduals, CleanResiduals, PickExe, ClearError, ForceQuit, ExtensionScript, FocusApp
+  LaunchApp, StopApp, ToggleApp, ConnectChannel, DisconnectChannel, DiscoveredApps, InspectResiduals, CleanResiduals, PickExe, ClearError, ForceQuit, ExtensionScript, FocusApp
 } from '../wailsjs/go/main/App';
 import { EventsOn, WindowHide } from '../wailsjs/runtime/runtime';
 
@@ -108,11 +108,11 @@ function renderMain() {
       : (!ready
         ? `通道未就绪：${state.launchBlockReason || '无法启动'}`
         : (a.action === 'restart' ? '重启并进入隔离' : '通过 ProcCage 启动'));
-    const status = !a.enabled ? '未启用' : a.action === 'restart' ? '需重启生效' : a.action === 'open' ? (ready ? '已托管启动' : '通道不可用') : !ready ? (state.nodeSelected ? '通道不可用' : '请先选择节点') : '未运行';
+    const status = !a.enabled ? '未启用' : !state.nodeSelected ? '请先选择节点' : a.action === 'restart' ? '需重启生效' : a.action === 'open' ? (ready ? '已托管启动' : '通道不可用') : !ready ? '通道不可用' : '未运行';
     return `<div class="app-row">
       <div class="app-icon">${iconTile(a)}</div>
       <div class="app-main">
-        <div class="app-name" title="${esc(a.exePath)}">${esc(a.name)} <span class="experimental">实验性</span></div>
+        <div class="app-name" title="${esc(a.exePath)}">${esc(a.name)} ${/^(Antigravity|Codex)$/i.test(a.name) ? '' : '<span class="experimental">实验性</span>'}</div>
         <div class="app-state ${esc(a.state)}">${esc(status)}</div>
       </div>
       ${a.action === 'start' && a.enabled ? `<button class="row-action start" data-run="${esc(a.name)}" data-action="start" ${blocked ? 'disabled' : ''} title="${esc(title)}">${busy === a.name ? '…' : label}</button>` : ''}
@@ -160,7 +160,7 @@ function renderMain() {
   const channelCard = `<div class="channel-card">
     <div class="ch-head">
       <span class="ch-title">专用通道</span>
-      <span class="ch-port">${state.nodeSelected ? esc(state.guardText || '') : ''}</span>
+      <span class="ch-port">${state.nodeSelected ? (ready ? '已连接' : state.channelStopped ? '已断开' : '不可用') : ''}</span>
       <button class="link-btn" data-act="open-nodes">${state.nodeSelected ? '切换节点' : '选择节点'}</button>
     </div>
     <div class="ch-node">
@@ -172,11 +172,14 @@ function renderMain() {
         <span class="ch-label">出口</span>
         <span class="ch-ip ${state.egress.stale ? 'stale' : ''}">${esc(state.egress.ip || '未知')}</span>
         ${state.egress.stale ? '<span class="tag-stale">过期</span>' : ''}
-        <span class="ch-region">${esc(state.egress.region || '')}</span>
+        <span class="ch-region">${esc(regionName(state.egress.region))}</span>
         <button class="icon-btn" data-act="refresh-egress" title="刷新出口" ${ready ? '' : 'disabled'}>↻</button>
       </div>
       <div class="ch-meta">${state.nodeSelected ? esc(egressLine(state.egress)) : ''}</div>
+      ${state.egress.changed && state.egress.status === 'success' ? '<div class="ch-meta egress-changed">出口已变化</div>' : ''}
+      ${state.egress.checkedAt ? `<div class="ch-meta">${esc(state.egress.source)} · ${esc(state.egress.checkedAt)}</div>` : ''}
     </div>
+    ${state.nodeSelected ? `<button class="btn channel-action" data-act="toggle-channel" ${busy === 'channel' ? 'disabled' : ''}>${busy === 'channel' ? '处理中…' : ready ? '断开通道' : '连接通道'}</button>` : ''}
   </div>`;
 
   app.innerHTML = `
@@ -190,7 +193,7 @@ function renderMain() {
         </div>
       </div>
 
-      ${g === 'active' || (state.clashConnected && !state.nodeSelected) ? '' : issueBlock}
+      ${g === 'active' || state.channelStopped || (state.clashConnected && !state.nodeSelected) ? '' : issueBlock}
       ${channelCard}
 
       <div class="list-card">
@@ -206,17 +209,25 @@ function renderMain() {
       ${state.migrationNote ? `<div class="note-bar">${esc(state.migrationNote)}</div>` : ''}
       ${state.guardErrorText ? `<div class="err-bar">${esc(state.guardErrorText)}</div>` : ''}
       ${state.lastError ? `<div class="err-bar">${esc(state.lastError)}</div>` : ''}
+      <div class="footer-note">仅检测专用通道出口，断开保留窗口与登录状态</div>
       ${notice ? `<div class="toast">${esc(notice)}</div>` : ''}
     </div>`;
 }
 
+function regionName(code) {
+  if (!code) return '';
+  try { return new Intl.DisplayNames(['zh-CN'], {type:'region'}).of(code) || code; } catch { return code; }
+}
+function cityName(city) {
+  return ({'Los Angeles':'洛杉矶','Tokyo':'东京','Singapore':'新加坡','Hong Kong':'香港','New York':'纽约','San Jose':'圣何塞','Seattle':'西雅图','London':'伦敦','Frankfurt':'法兰克福'})[city] || city;
+}
 function egressLine(e) {
   if (!e) return '';
   if (e.status === 'checking') return '正在检测出口…';
   if (e.status === 'stale') return '出口数据已过期';
   if (e.status === 'failed') return e.error || '出口检测失败';
   const parts = [];
-  if (e.city) parts.push(e.city);
+  if (e.city) parts.push(cityName(e.city));
   if (e.org) parts.push(e.org);
   if (e.asn) parts.push(e.asn);
   if (e.netType) parts.push(e.netType);
@@ -275,8 +286,8 @@ function renderEgressSheet() {
   const e = state.egress;
   const rows = [
     ['IP', e.ip || '未知'],
-    ['地区', e.region || '未知'],
-    ['城市', e.city || '未知'],
+    ['地区', regionName(e.region) || '未知'],
+    ['城市', cityName(e.city) || '未知'],
     ['运营商', e.org || '未知'],
     ['ASN', e.asn || '未知'],
     ['网络类型', e.netType || '未知'],
@@ -388,6 +399,12 @@ function bindEvents() {
           state = await RefreshEgress();
           busy = ''; render();
           break;
+        case 'toggle-channel':
+          if (busy) break;
+          busy = 'channel'; render();
+          try { state = state.channelReady ? await DisconnectChannel() : await ConnectChannel(); toast(state.channelReady ? '专用通道已连接' : '专用通道已断开'); }
+          catch (e) { state = await GetState(); state.lastError = String(e && e.message ? e.message : e); }
+          busy = ''; render(); break;
         case 'open-nodes': nodeSearch = ''; nodeScroll = null; overlay = 'nodes'; state = await GetNodeGroup(); render(); break;
         case 'open-egress': overlay = 'egress'; render(); break;
         case 'open-connect': overlay = 'connect'; render(); break;

@@ -52,6 +52,7 @@ export namespace main {
 	    }
 	}
 	export class DedicatedStatus {
+	    portChanged: boolean;
 	    node: string;
 	    port: number;
 	    processRunning: boolean;
@@ -64,6 +65,7 @@ export namespace main {
 	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.portChanged = source["portChanged"];
 	        this.node = source["node"];
 	        this.port = source["port"];
 	        this.processRunning = source["processRunning"];
@@ -72,6 +74,8 @@ export namespace main {
 	    }
 	}
 	export class EgressView {
+	    baseline: string;
+	    changed: boolean;
 	    status: string;
 	    ip: string;
 	    region: string;
@@ -92,6 +96,8 @@ export namespace main {
 	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.baseline = source["baseline"];
+	        this.changed = source["changed"];
 	        this.status = source["status"];
 	        this.ip = source["ip"];
 	        this.region = source["region"];
@@ -128,6 +134,7 @@ export namespace main {
 	    }
 	}
 	export class ViewState {
+	    channelStopped: boolean;
 	    activeNode: string;
 	    corePath: string;
 	    egressService: string;
@@ -169,6 +176,7 @@ export namespace main {
 	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.channelStopped = source["channelStopped"];
 	        this.activeNode = source["activeNode"];
 	        this.corePath = source["corePath"];
 	        this.egressService = source["egressService"];

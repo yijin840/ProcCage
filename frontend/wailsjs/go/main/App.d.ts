@@ -15,6 +15,10 @@ export function ClearError():Promise<main.ViewState>;
 
 export function ConfigPath():Promise<string>;
 
+export function ConnectChannel():Promise<main.ViewState>;
+
+export function DisconnectChannel():Promise<main.ViewState>;
+
 export function DiscoveredApps():Promise<Array<main.AppView>>;
 
 export function ExtensionScript():Promise<string>;
