@@ -12,6 +12,7 @@ import (
 	"ProcCage/internal/control"
 	"ProcCage/internal/discovery"
 	"ProcCage/internal/engine"
+	"ProcCage/internal/mihomo"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 	"golang.org/x/sys/windows"
 )
@@ -39,7 +40,52 @@ func (a *App) refreshDedicated() {
 		a.clashFailures++
 	}
 	clashPresent := clash || (wasClash && a.clashFailures < 3)
+	var profileID string
+	var profileErr error
+	if cfg.DedicatedNode != "" {
+		profileID, profileErr = a.subscriptionID()
+		if profileErr != nil {
+			a.subscriptionFailures++
+		} else {
+			a.subscriptionFailures = 0
+		}
+	} else {
+		a.subscriptionFailures = 0
+	}
 	a.dedicatedMu.Lock()
+	if cfg.DedicatedNode != "" && profileErr == nil && (cfg.SubscriptionID == "" || cfg.SubscriptionID != profileID) {
+		// Recheck after waiting for the core lock so a concurrent user selection
+		// cannot be cleared using an older snapshot.
+		currentID, err := a.subscriptionID()
+		a.mu.Lock()
+		changed := err == nil && currentID == profileID && a.cfg.DedicatedNode == cfg.DedicatedNode && a.cfg.SubscriptionID == cfg.SubscriptionID
+		a.mu.Unlock()
+		if changed {
+			stopErr := a.dedicated.Stop()
+			a.dedicatedPort, a.dedicatedNode = 0, ""
+			a.mu.Lock()
+			a.verifySeq.Add(1)
+			a.cfg.DedicatedNode, a.cfg.SubscriptionID = "", ""
+			a.pendingNode, a.nodeListSubscriptionID = "", ""
+			a.state.NodePending = ""
+			a.state.NodeMembers = nil
+			a.state.Egress = EgressView{}
+			a.state.LastError = "Clash 订阅已变化或来源未确认，请重新选择节点"
+			if stopErr != nil {
+				a.state.LastError = "专用核心清理失败：" + stopErr.Error()
+			}
+			if err := a.store.Save(a.cfg); err != nil {
+				a.state.LastError = "保存订阅状态失败：" + err.Error()
+			}
+			cfg = *a.cfg
+			cfg.Apps = append([]config.App(nil), a.cfg.Apps...)
+			a.mu.Unlock()
+		}
+	}
+	if cfg.DedicatedNode != "" && a.subscriptionFailures >= 3 {
+		_ = a.dedicated.Stop()
+		a.dedicatedPort, a.dedicatedNode = 0, ""
+	}
 	if !clashPresent {
 		running, _ := a.dedicated.ProcessState()
 		if running {
@@ -89,6 +135,8 @@ func (a *App) refreshDedicated() {
 	switch {
 	case !clashPresent:
 		a.state.GuardText = "Clash 未运行或连接不可用"
+	case cfg.DedicatedNode != "" && a.subscriptionFailures >= 3:
+		a.state.GuardText = "无法确认 Clash 订阅"
 	case cfg.DedicatedNode == "":
 		a.state.GuardText = "未选择节点"
 	case stopped:
@@ -128,14 +176,29 @@ func (a *App) refreshDedicated() {
 }
 
 func (a *App) refreshNodeGroup() {
+	id, err := a.subscriptionID()
+	if err != nil {
+		a.mu.Lock()
+		a.nodeListSubscriptionID = ""
+		a.state.NodeError = err.Error()
+		a.mu.Unlock()
+		return
+	}
 	nodes, err := a.AvailableDedicatedNodes()
+	if err == nil {
+		if current, e := a.subscriptionID(); e != nil || current != id {
+			err = fmt.Errorf("订阅已变化，请刷新节点列表")
+		}
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.state.NodeMembers = nil
 	if err != nil {
+		a.nodeListSubscriptionID = ""
 		a.state.NodeError = err.Error()
 		return
 	}
+	a.nodeListSubscriptionID = id
 	for _, n := range nodes {
 		if !isAnnouncement(n.Name) {
 			a.state.NodeMembers = append(a.state.NodeMembers, n.Name)
@@ -143,6 +206,21 @@ func (a *App) refreshNodeGroup() {
 	}
 	a.state.NodeSelected = a.cfg.DedicatedNode
 	a.state.NodeError = ""
+}
+
+func currentSubscriptionID() (string, error) {
+	base, err := os.UserConfigDir()
+	if err != nil {
+		return "", fmt.Errorf("无法读取 Clash 订阅信息")
+	}
+	return mihomo.SubscriptionID(filepath.Join(base, "io.github.clash-verge-rev.clash-verge-rev"))
+}
+
+func (a *App) subscriptionID() (string, error) {
+	if a.subscriptionLookup != nil {
+		return a.subscriptionLookup()
+	}
+	return currentSubscriptionID()
 }
 
 func isAnnouncement(name string) bool {
@@ -181,6 +259,7 @@ func (a *App) ApplyNode() (ViewState, error) {
 	a.mu.Lock()
 	name := a.pendingNode
 	previousNode := a.cfg.DedicatedNode
+	listID := a.nodeListSubscriptionID
 	clashPort := a.cfg.ClashPort
 	a.verifySeq.Add(1)
 	a.state.Egress.Stale = a.state.Egress.IP != ""
@@ -190,10 +269,14 @@ func (a *App) ApplyNode() (ViewState, error) {
 	if name == "" {
 		return a.GetState(), fmt.Errorf("请选择节点")
 	}
+	currentID, idErr := a.subscriptionID()
+	if idErr != nil || listID == "" || listID != currentID {
+		return a.GetState(), fmt.Errorf("订阅已变化，请刷新节点列表后重新选择")
+	}
 	if ok, _ := control.ClashAlive(clashPort); !ok {
 		return a.GetState(), fmt.Errorf("Clash 连接不可用")
 	}
-	result, err := a.StartDedicatedNode(name)
+	result, err := a.startDedicatedNode(name, true, listID)
 	a.mu.Lock()
 	if err != nil {
 		a.state.NodeError = err.Error()
@@ -247,7 +330,7 @@ func (a *App) ConnectChannel() (ViewState, error) {
 	if alive, _ := control.ClashAlive(port); !alive {
 		return a.GetState(), fmt.Errorf("Clash 连接不可用")
 	}
-	status, err := a.StartDedicatedNode(node)
+	status, err := a.startDedicatedNode(node, false, "")
 	if err != nil {
 		a.refresh()
 		return a.GetState(), err

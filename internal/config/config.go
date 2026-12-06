@@ -20,8 +20,9 @@ const (
 
 // AppConfig 是 ProcCage 的持久化配置
 type AppConfig struct {
-	CorePath      string `json:"core_path,omitempty"`
-	EgressService string `json:"egress_service,omitempty"`
+	SubscriptionID string `json:"subscription_id,omitempty"`
+	CorePath       string `json:"core_path,omitempty"`
+	EgressService  string `json:"egress_service,omitempty"`
 	// DedicatedNode is a local node name, not a copied credential. The actual
 	// outbound definition is loaded from the authorized source at startup.
 	DedicatedNode string `json:"dedicated_node,omitempty"`

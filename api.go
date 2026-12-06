@@ -369,6 +369,10 @@ func (a *App) AvailableDedicatedNodes() ([]mihomo.Node, error) {
 // RememberDedicatedNode persists the requested node only. It does not switch
 // an active core or claim that any application is protected by that node.
 func (a *App) RememberDedicatedNode(name string) error {
+	id, err := a.subscriptionID()
+	if err != nil {
+		return err
+	}
 	nodes, err := a.AvailableDedicatedNodes()
 	if err != nil {
 		return err
@@ -383,15 +387,21 @@ func (a *App) RememberDedicatedNode(name string) error {
 	if !found {
 		return fmt.Errorf("指定节点不可用")
 	}
+	if current, e := a.subscriptionID(); e != nil || current != id {
+		return fmt.Errorf("订阅已变化，请刷新节点列表")
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.configBroken {
 		return fmt.Errorf("配置异常，拒绝保存节点")
 	}
 	old := a.cfg.DedicatedNode
+	oldID := a.cfg.SubscriptionID
 	a.cfg.DedicatedNode = name
+	a.cfg.SubscriptionID = id
 	if err = a.store.Save(a.cfg); err != nil {
 		a.cfg.DedicatedNode = old
+		a.cfg.SubscriptionID = oldID
 		return fmt.Errorf("保存节点失败: %w", err)
 	}
 	return nil
