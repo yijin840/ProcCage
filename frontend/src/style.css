@@ -436,8 +436,11 @@ html { scrollbar-width: thin; scrollbar-color: #333c46 transparent; }
 }
 
 /* ---- transparent proxy row controls & file drop ---- */
-.drop-zone { --wails-drop-target: drop; }
-.list-card.wails-drop-target-active { border-color: #2ecc71; background: #1a2722; }
+html, body, #app, .drop-zone { --wails-drop-target: drop; }
+.sheet-mask, .settings-view { --wails-drop-target: none; }
+.list-card { flex: 1 1 auto; min-height: 0; max-height: none; }
+.list-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+.list-card.wails-drop-target-active, .add-view.wails-drop-target-active .pick-list { border-color: #2ecc71; background: #1a2722; }
 .auth-card .auth-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .row-switch { display: inline-flex; align-items: center; flex: none; cursor: pointer; }
 .row-switch input {
@@ -449,8 +452,12 @@ html { scrollbar-width: thin; scrollbar-color: #333c46 transparent; }
   width: 14px; height: 14px; border-radius: 50%; background: #fff; transition: transform .15s;
 }
 .row-switch input:checked { background: #2ecc71; }
+.row-switch.pending input:checked { background: #4c5a68; }
+.row-switch.blocked input:checked { background: #c87b32; }
 .row-switch input:checked::after { transform: translateX(14px); }
 .row-switch input:disabled { opacity: .5; cursor: default; }
+.sheet-body { font-size: 13px; color: #e8edf2; line-height: 1.5; word-break: break-word; }
+.confirm-sheet .sheet-actions { margin-top: 4px; }
 .row-remove {
   flex: none; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 5px;
   background: transparent; color: #6c7886; font-size: 15px; line-height: 1; cursor: pointer;

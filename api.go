@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -14,6 +15,7 @@ import (
 	"ProcCage/internal/engine"
 	"ProcCage/internal/launcher"
 	"ProcCage/internal/mihomo"
+	"ProcCage/internal/transparent"
 	"ProcCage/internal/winexec"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
@@ -51,13 +53,17 @@ func (a *App) readManagedGroup() (*mihomo.Group, error) {
 }
 
 // ToggleApp enables or disables an application and immediately applies or
-// revokes its transparent proxy rules without restarting the application.
+// revokes its proxy rules without restarting the application.
 func (a *App) ToggleApp(name string, enabled bool) ViewState {
 	a.launchMu.Lock()
 	defer a.launchMu.Unlock()
 	a.mu.Lock()
+	foundIdx := -1
+	prevEnabled := false
 	for i := range a.cfg.Apps {
 		if a.cfg.Apps[i].Name == name {
+			foundIdx = i
+			prevEnabled = a.cfg.Apps[i].Enabled
 			a.cfg.Apps[i].Enabled = enabled
 			break
 		}
@@ -69,8 +75,27 @@ func (a *App) ToggleApp(name string, enabled bool) ViewState {
 	}
 	a.state.LastError = ""
 	a.mu.Unlock()
-	if _, err := a.syncTransparent(enabled); err != nil && enabled {
-		a.setError(err.Error())
+
+	allowElev := enabled && (a.isChannelReady() || a.isProxyRunning())
+	if _, err := a.syncTransparent(allowElev); err != nil {
+		switch {
+		case errors.Is(err, transparent.ErrNotElevated):
+			// Channel is not connected yet; keep enabled state quietly until the user connects.
+		case errors.Is(err, transparent.ErrUACDenied):
+			if enabled && foundIdx >= 0 {
+				a.mu.Lock()
+				if foundIdx < len(a.cfg.Apps) && a.cfg.Apps[foundIdx].Name == name {
+					a.cfg.Apps[foundIdx].Enabled = prevEnabled
+					_ = a.store.Save(a.cfg)
+				}
+				a.mu.Unlock()
+			}
+			a.setError(err.Error())
+		default:
+			if enabled {
+				a.setError(err.Error())
+			}
+		}
 	}
 	a.refresh()
 	return a.GetState()
@@ -81,8 +106,9 @@ func (a *App) AddAppFromPath(path string) ViewState {
 	return a.AddApp("", path, true)
 }
 
-// AddApp adds an application, saves configuration, and immediately activates
-// transparent proxying (requesting UAC on demand if not yet elevated).
+// AddApp adds an application, saves configuration, and applies proxy rules when
+// the dedicated channel or proxy helper is active. Adding an app is never
+// blocked or polluted by un-elevated state when the channel is not yet connected.
 func (a *App) AddApp(name, exePath string, scanDir bool) ViewState {
 	exePath = strings.TrimSpace(exePath)
 	if exePath == "" {
@@ -118,19 +144,25 @@ func (a *App) AddApp(name, exePath string, scanDir bool) ViewState {
 	}
 
 	name = strings.TrimSpace(name)
+	stem := strings.TrimSuffix(filepath.Base(exePath), filepath.Ext(exePath))
 	family := discovery.PackageFamily(exePath)
 	if found, ok := discovery.Classify(exePath); ok {
 		if found.PackageFamily != "" {
 			exePath, name, family = found.ExePath, found.Name, found.PackageFamily
-		} else if name == "" {
+		} else if name == "" || strings.EqualFold(name, stem) {
 			name = found.Name
 		}
 		if found.ScanDir {
 			scanDir = true
 		}
 	}
+	if name == "" || strings.EqualFold(name, stem) {
+		if friendly := discovery.DisplayName(exePath); friendly != "" {
+			name = friendly
+		}
+	}
 	if name == "" {
-		name = strings.TrimSuffix(filepath.Base(exePath), filepath.Ext(exePath))
+		name = stem
 	}
 	// Always scan the application's own directory (excluding shared tools) so
 	// dedicated helper processes (such as Antigravity language_server.exe or
@@ -165,15 +197,15 @@ func (a *App) AddApp(name, exePath string, scanDir bool) ViewState {
 	}
 	a.state.LastError = ""
 	a.mu.Unlock()
-	if _, err := a.syncTransparent(true); err != nil {
+	if _, err := a.syncTransparent(a.isChannelReady()); err != nil && !errors.Is(err, transparent.ErrNotElevated) && !errors.Is(err, transparent.ErrUACDenied) {
 		a.setError(err.Error())
 	}
 	a.refresh()
 	return a.GetState()
 }
 
-// RemoveApp removes an application and immediately revokes its transparent
-// proxy rules without closing or disturbing the running application.
+// RemoveApp removes an application and immediately revokes its proxy rules
+// without closing or disturbing the running application.
 func (a *App) RemoveApp(name string) (ViewState, error) {
 	a.launchMu.Lock()
 	defer a.launchMu.Unlock()
@@ -193,7 +225,7 @@ func (a *App) RemoveApp(name string) (ViewState, error) {
 	}
 	a.state.LastError = ""
 	a.mu.Unlock()
-	if _, err := a.syncTransparent(false); err != nil {
+	if _, err := a.syncTransparent(false); err != nil && !errors.Is(err, transparent.ErrNotElevated) {
 		a.setError(err.Error())
 	}
 	a.refresh()

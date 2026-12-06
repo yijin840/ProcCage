@@ -10,6 +10,10 @@ export function AddAppFromPath(arg1) {
   return window['go']['main']['App']['AddAppFromPath'](arg1);
 }
 
+export function AddDroppedPaths(arg1) {
+  return window['go']['main']['App']['AddDroppedPaths'](arg1);
+}
+
 export function ApplyNode() {
   return window['go']['main']['App']['ApplyNode']();
 }

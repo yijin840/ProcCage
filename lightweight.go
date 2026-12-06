@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -59,6 +60,35 @@ func resolveManagedRulePaths(apps []config.App) []string {
 		}
 	}
 	return paths
+}
+
+func (a *App) hasEnabledApps() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.cfg == nil {
+		return false
+	}
+	for _, app := range a.cfg.Apps {
+		if app.Enabled {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) isChannelReady() bool {
+	a.mu.Lock()
+	ready := a.state.ChannelReady
+	a.mu.Unlock()
+	return ready
+}
+
+func (a *App) isProxyRunning() bool {
+	if a.proxyMgr == nil {
+		return false
+	}
+	st := a.proxyMgr.Status()
+	return st.HelperRunning || st.EngineStarted
 }
 
 func (a *App) syncTransparent(allowElevation bool) (transparent.Status, error) {
@@ -124,13 +154,27 @@ func (a *App) EnableTransparentProxy() (ViewState, error) {
 	return a.GetState(), err
 }
 
-func (a *App) handleFileDrop(x, y int, paths []string) {
-	if len(paths) == 0 {
-		return
+// DropResult summarizes the outcome of files dragged into the window.
+type DropResult struct {
+	State   ViewState `json:"state"`
+	Added   int       `json:"added"`
+	Message string    `json:"message"`
+}
+
+// AddDroppedPaths processes one or more .exe/.lnk file paths dropped onto the window.
+func (a *App) AddDroppedPaths(paths []string) DropResult {
+	var clean []string
+	for _, p := range paths {
+		if t := strings.TrimSpace(p); t != "" {
+			clean = append(clean, t)
+		}
+	}
+	if len(clean) == 0 {
+		return DropResult{State: a.GetState()}
 	}
 	added := 0
 	var lastErr string
-	for _, p := range paths {
+	for _, p := range clean {
 		st := a.AddAppFromPath(p)
 		if st.LastError != "" {
 			lastErr = st.LastError
@@ -138,20 +182,16 @@ func (a *App) handleFileDrop(x, y int, paths []string) {
 			added++
 		}
 	}
-	if a.ctx != nil {
-		var msg string
-		switch {
-		case added > 0 && lastErr == "":
-			msg = fmt.Sprintf("已添加 %d 个应用", added)
-		case added > 0 && lastErr != "":
-			msg = fmt.Sprintf("已添加 %d 个应用（部分跳过：%s）", added, lastErr)
-		case lastErr != "":
-			msg = lastErr
-		}
-		if msg != "" {
-			runtime.EventsEmit(a.ctx, "drop-result", msg)
-		}
+	var msg string
+	switch {
+	case added > 0 && lastErr == "":
+		msg = fmt.Sprintf("已添加 %d 个应用", added)
+	case added > 0 && lastErr != "":
+		msg = fmt.Sprintf("已添加 %d 个应用（部分跳过：%s）", added, lastErr)
+	case lastErr != "":
+		msg = lastErr
 	}
+	return DropResult{State: a.GetState(), Added: added, Message: msg}
 }
 
 // refreshDedicated observes the owned core and reconciles transparent proxy state
@@ -302,24 +342,13 @@ func (a *App) refreshDedicated() {
 		a.state.GuardText = "未选择节点"
 	case stopped:
 		a.state.Guard = channel.GuardBlocking
-		a.state.GuardText = "专用通道已断开（受管应用已阻断）"
+		a.state.GuardText = "专用通道已断开"
 	case ready && node == cfg.DedicatedNode:
 		a.state.Guard = channel.GuardActive
-		a.state.GuardText = "专用通道已启动"
-	}
-	hasEnabledApps := false
-	for _, app := range cfg.Apps {
-		if app.Enabled {
-			hasEnabledApps = true
-			break
-		}
-	}
-	if hasEnabledApps && !proxySt.EngineStarted {
-		if proxySt.LastError != "" {
-			a.state.GuardErrorText = "透明代理未生效：" + proxySt.LastError
-		} else if proxySt.NeedsElevation {
-			a.state.GuardErrorText = "透明代理尚未授权，已启用应用当前未受管"
-		}
+		a.state.GuardText = "专用通道已连接"
+	default:
+		a.state.Guard = channel.GuardBlocking
+		a.state.GuardText = "专用通道未连接"
 	}
 	a.state.ChannelDetail = ""
 	a.state.LaunchBlockReason = a.state.GuardText
@@ -340,15 +369,18 @@ func (a *App) refreshDedicated() {
 		case !app.Enabled:
 			v.State = AppStopped
 			v.StateText = "未启用"
-		case !proxySt.EngineStarted && proxySt.NeedsElevation:
+		case !proxySt.EngineStarted && !ready:
 			v.State = AppUnmanaged
-			v.StateText = "未受管 · 需授权启用"
+			v.StateText = "待连接生效"
 		case !proxySt.EngineStarted:
 			v.State = AppUnmanaged
-			v.StateText = "未受管 · 管控未就绪"
+			v.StateText = "需管理员权限"
 		case ready:
 			v.State = AppIsolated
 			v.StateText = "代理生效中"
+		case stopped:
+			v.State = AppBlocked
+			v.StateText = "已阻断 · 通道已断开"
 		default:
 			v.State = AppBlocked
 			v.StateText = "已阻断 · 通道不可用"
@@ -479,7 +511,9 @@ func (a *App) ApplyNode() (ViewState, error) {
 	}
 	a.mu.Unlock()
 	if err == nil {
-		_, _ = a.syncTransparent(false)
+		if _, syncErr := a.syncTransparent(a.hasEnabledApps()); syncErr != nil && !errors.Is(syncErr, transparent.ErrNotElevated) && !errors.Is(syncErr, transparent.ErrUACDenied) {
+			a.setError(syncErr.Error())
+		}
 	}
 	a.refresh()
 	if err == nil {
@@ -525,8 +559,11 @@ func (a *App) ConnectChannel() (ViewState, error) {
 	}
 	a.mu.Lock()
 	a.state.ClashConnected = true
+	a.state.LastError = ""
 	a.mu.Unlock()
-	_, _ = a.syncTransparent(false)
+	if _, syncErr := a.syncTransparent(a.hasEnabledApps()); syncErr != nil && !errors.Is(syncErr, transparent.ErrNotElevated) && !errors.Is(syncErr, transparent.ErrUACDenied) {
+		a.setError(syncErr.Error())
+	}
 	a.refresh()
 	go a.updateEgressInfo()
 	return a.GetState(), nil

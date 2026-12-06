@@ -44,4 +44,17 @@ func TestResolveShortcutTarget(t *testing.T) {
 	if _, err := ResolveShortcutTarget(badLnk); err == nil {
 		t.Fatal("expected error for shortcut pointing to non-.exe file")
 	}
+
+	// If real Public Desktop Microsoft Edge shortcut exists, verify it resolves cleanly.
+	const realEdgeLnk = `C:\Users\Public\Desktop\Microsoft Edge.lnk`
+	if _, err := os.Stat(realEdgeLnk); err == nil {
+		resolved, err := ResolveShortcutTarget(realEdgeLnk)
+		if err != nil {
+			t.Fatalf("ResolveShortcutTarget(%q) failed: %v", realEdgeLnk, err)
+		}
+		t.Logf("real Edge shortcut resolved to: %s", resolved)
+		if !strings.EqualFold(filepath.Base(resolved), "msedge.exe") {
+			t.Fatalf("expected msedge.exe, got %q", resolved)
+		}
+	}
 }

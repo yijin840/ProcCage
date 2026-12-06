@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -52,6 +53,9 @@ func ResolveShortcutTarget(lnkPath string) (string, error) {
 	if _, err := os.Stat(absLnk); err != nil {
 		return "", fmt.Errorf("快捷方式不存在: %w", err)
 	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 
 	hr, _, _ := procCoInitializeEx.Call(0, 0x2) // COINIT_APARTMENTTHREADED
 	if hr == 0 || hr == 1 {
@@ -106,11 +110,23 @@ func ResolveShortcutTarget(lnkPath string) (string, error) {
 		0,
 		0x4, // SLGP_RAWPATH
 	)
-	if int32(hr) < 0 {
-		return "", fmt.Errorf("无法提取快捷方式目标路径 (0x%x)", uint32(hr))
-	}
-
 	target := strings.TrimSpace(windows.UTF16ToString(buf))
+	if int32(hr) < 0 || target == "" {
+		// Retry with standard flags in case SLGP_RAWPATH returned empty for a shell link.
+		buf = make([]uint16, 4096)
+		hr, _, _ = syscall.SyscallN(
+			shellLink.vtbl.methods[3],
+			uintptr(unsafe.Pointer(shellLink)),
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(len(buf)),
+			0,
+			0,
+		)
+		if int32(hr) < 0 {
+			return "", fmt.Errorf("无法提取快捷方式目标路径 (0x%x)", uint32(hr))
+		}
+		target = strings.TrimSpace(windows.UTF16ToString(buf))
+	}
 	if target == "" {
 		return "", errors.New("该快捷方式没有指向可执行文件（可能是应用商店快捷方式，请从列表选择或拖入 .exe）")
 	}
