@@ -1,6 +1,8 @@
 package control
 
 import (
+	"net"
+	"strconv"
 	"strings"
 	"unsafe"
 
@@ -21,6 +23,48 @@ func SystemProxyOn() bool {
 		return false
 	}
 	return v == 1
+}
+
+// SystemProxyPort reads the loopback proxy port from Windows Internet Settings
+// when System Proxy is enabled. Returns 0 if disabled or non-loopback.
+func SystemProxyPort() int {
+	k, err := registry.OpenKey(registry.CURRENT_USER,
+		`Software\Microsoft\Windows\CurrentVersion\Internet Settings`, registry.QUERY_VALUE)
+	if err != nil {
+		return 0
+	}
+	defer k.Close()
+	enabled, _, err := k.GetIntegerValue("ProxyEnable")
+	if err != nil || enabled != 1 {
+		return 0
+	}
+	raw, _, err := k.GetStringValue("ProxyServer")
+	if err != nil {
+		return 0
+	}
+	for _, seg := range strings.Split(raw, ";") {
+		seg = strings.TrimSpace(seg)
+		if seg == "" {
+			continue
+		}
+		if _, after, ok := strings.Cut(seg, "="); ok {
+			seg = strings.TrimSpace(after)
+		}
+		seg = strings.TrimPrefix(strings.TrimPrefix(seg, "http://"), "https://")
+		host, portStr, err := net.SplitHostPort(seg)
+		if err != nil {
+			continue
+		}
+		ip := net.ParseIP(host)
+		if !strings.EqualFold(host, "localhost") && (ip == nil || !ip.IsLoopback()) {
+			continue
+		}
+		p, err := strconv.Atoi(portStr)
+		if err == nil && p > 0 && p <= 65535 {
+			return p
+		}
+	}
+	return 0
 }
 
 // TunOn 枚举网卡，按名称特征判断是否存在已启用的 TUN 虚拟网卡

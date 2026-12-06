@@ -16,6 +16,8 @@ go.work.sum
 
 # ProcCage runtime / build output
 build/bin/
+build/release/
+native/proxybridge/out/
 frontend/dist/
 node_modules/
 data/

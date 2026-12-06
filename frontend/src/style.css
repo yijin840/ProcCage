@@ -434,3 +434,26 @@ html { scrollbar-width: thin; scrollbar-color: #333c46 transparent; }
   flex: none; background: #1f2a33; border: 1px solid #2f4152; color: #9dbccd;
   padding: 7px 10px; border-radius: 8px; font-size: 10.5px; line-height: 1.45;
 }
+
+/* ---- transparent proxy row controls & file drop ---- */
+.drop-zone { --wails-drop-target: drop; }
+.list-card.wails-drop-target-active { border-color: #2ecc71; background: #1a2722; }
+.auth-card .auth-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.row-switch { display: inline-flex; align-items: center; flex: none; cursor: pointer; }
+.row-switch input {
+  appearance: none; width: 32px; height: 18px; border-radius: 9px;
+  background: #3a434e; position: relative; cursor: pointer; transition: background .15s;
+}
+.row-switch input::after {
+  content: ""; position: absolute; top: 2px; left: 2px;
+  width: 14px; height: 14px; border-radius: 50%; background: #fff; transition: transform .15s;
+}
+.row-switch input:checked { background: #2ecc71; }
+.row-switch input:checked::after { transform: translateX(14px); }
+.row-switch input:disabled { opacity: .5; cursor: default; }
+.row-remove {
+  flex: none; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 5px;
+  background: transparent; color: #6c7886; font-size: 15px; line-height: 1; cursor: pointer;
+  display: grid; place-items: center;
+}
+.row-remove:hover { color: #ff9e9e; background: #3a2a2e; }

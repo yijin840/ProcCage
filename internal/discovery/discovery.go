@@ -73,7 +73,7 @@ func Classify(path string) (config.App, bool) {
 			}
 			path = p
 		}
-		return config.App{Name: "Codex", ExePath: path, PackageFamily: family, Enabled: true, Processes: []string{"ChatGPT.exe"}}, true
+		return config.App{Name: "Codex", ExePath: path, PackageFamily: family, Enabled: true, ScanDir: true, Processes: []string{"ChatGPT.exe", "Codex.exe", "codex.exe", "codex-code-mode-host.exe"}}, true
 	case name == "antigravity.exe":
 		return config.App{Name: "Antigravity", ExePath: path, Enabled: true, ScanDir: true, Processes: []string{filepath.Base(path)}}, true
 	}

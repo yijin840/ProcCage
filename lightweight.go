@@ -1,9 +1,9 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -13,11 +13,149 @@ import (
 	"ProcCage/internal/discovery"
 	"ProcCage/internal/engine"
 	"ProcCage/internal/mihomo"
+	"ProcCage/internal/transparent"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
-	"golang.org/x/sys/windows"
 )
 
-// refreshDedicated observes the owned core only. It never changes system rules.
+// detectClashProxyPort dynamically resolves the daily Clash local proxy listener
+// port from Clash Verge's running configuration or Windows System Proxy, never
+// confusing it with the controller API address or hardcoding a fixed port.
+func (a *App) detectClashProxyPort(fallback int) int {
+	if vcfg, err := a.vergeConfig(); err == nil {
+		if p := vcfg.ProxyPort(); p > 0 {
+			return p
+		}
+	}
+	if p := control.SystemProxyPort(); p > 0 {
+		return p
+	}
+	return fallback
+}
+
+func resolveManagedRulePaths(apps []config.App) []string {
+	var paths []string
+	seen := map[string]bool{}
+	for _, app := range apps {
+		if !app.Enabled {
+			continue
+		}
+		if app.PackageFamily == "" {
+			app.PackageFamily = discovery.PackageFamily(app.ExePath)
+		}
+		app.ExePath = discovery.ResolvePackageEntry(app.ExePath, app.PackageFamily)
+		// Ensure known multi-process apps (Antigravity / Codex) and directory-scanned
+		// apps resolve sibling helper executables under their own install directory.
+		if !app.ScanDir {
+			if found, ok := discovery.Classify(app.ExePath); ok && found.ScanDir {
+				app.ScanDir = true
+			}
+		}
+		for _, p := range engine.GuardPaths(app, 3) {
+			key := strings.ToLower(p)
+			if !seen[key] {
+				seen[key] = true
+				paths = append(paths, p)
+			}
+		}
+	}
+	return paths
+}
+
+func (a *App) syncTransparent(allowElevation bool) (transparent.Status, error) {
+	if a.proxyMgr == nil || a.closing.Load() {
+		return transparent.Status{}, nil
+	}
+	a.proxyMu.Lock()
+	defer a.proxyMu.Unlock()
+
+	a.mu.Lock()
+	if a.cfg == nil {
+		a.mu.Unlock()
+		return transparent.Status{}, nil
+	}
+	apps := append([]config.App(nil), a.cfg.Apps...)
+	fallbackClashPort := a.cfg.ClashPort
+	clashConnected := a.state.ClashConnected
+	a.mu.Unlock()
+
+	clashPort := a.detectClashProxyPort(fallbackClashPort)
+
+	a.dedicatedMu.Lock()
+	running, dedPID := a.dedicated.ProcessState()
+	dedPort := a.dedicatedPort
+	stopped := a.channelStopped
+	owned := false
+	if running && dedPort > 0 {
+		owned, _ = a.dedicated.OwnsListener(uint16(dedPort))
+	}
+	a.dedicatedMu.Unlock()
+
+	channelReady := clashConnected && running && owned && !stopped && dedPort > 0
+	paths := resolveManagedRulePaths(apps)
+
+	spec := transparent.ApplySpec{
+		ClashPort: uint16(clashPort),
+		Mode:      transparent.ModeBlock,
+		Paths:     paths,
+	}
+	if channelReady {
+		spec.Mode = transparent.ModeProxy
+		spec.DedicatedPort = uint16(dedPort)
+		spec.ExcludedPID = uint32(dedPID)
+	}
+
+	st, err := a.proxyMgr.Sync(context.Background(), spec, allowElevation)
+	if err != nil && err != transparent.ErrNotElevated {
+		a.logRuntime("透明代理同步失败: %v", err)
+	}
+	return st, err
+}
+
+// EnableTransparentProxy explicitly requests UAC elevation (when needed) and
+// applies rules for all enabled applications.
+func (a *App) EnableTransparentProxy() (ViewState, error) {
+	_, err := a.syncTransparent(true)
+	if err != nil {
+		a.setError(err.Error())
+	} else {
+		a.setError("")
+	}
+	a.refresh()
+	return a.GetState(), err
+}
+
+func (a *App) handleFileDrop(x, y int, paths []string) {
+	if len(paths) == 0 {
+		return
+	}
+	added := 0
+	var lastErr string
+	for _, p := range paths {
+		st := a.AddAppFromPath(p)
+		if st.LastError != "" {
+			lastErr = st.LastError
+		} else {
+			added++
+		}
+	}
+	if a.ctx != nil {
+		var msg string
+		switch {
+		case added > 0 && lastErr == "":
+			msg = fmt.Sprintf("已添加 %d 个应用", added)
+		case added > 0 && lastErr != "":
+			msg = fmt.Sprintf("已添加 %d 个应用（部分跳过：%s）", added, lastErr)
+		case lastErr != "":
+			msg = lastErr
+		}
+		if msg != "" {
+			runtime.EventsEmit(a.ctx, "drop-result", msg)
+		}
+	}
+}
+
+// refreshDedicated observes the owned core and reconciles transparent proxy state
+// without ever popping a background UAC prompt.
 func (a *App) refreshDedicated() {
 	if a.closing.Load() {
 		return
@@ -33,7 +171,18 @@ func (a *App) refreshDedicated() {
 	cfg.Apps = append([]config.App(nil), a.cfg.Apps...)
 	wasClash := a.state.ClashConnected
 	a.mu.Unlock()
-	clash, _ := control.ClashAlive(cfg.ClashPort)
+
+	clashPort := a.detectClashProxyPort(cfg.ClashPort)
+	if clashPort > 0 && clashPort != cfg.ClashPort {
+		a.mu.Lock()
+		if a.cfg != nil {
+			a.cfg.ClashPort = clashPort
+		}
+		a.mu.Unlock()
+		cfg.ClashPort = clashPort
+	}
+
+	clash, _ := control.ClashAlive(clashPort)
 	if clash {
 		a.clashFailures = 0
 	} else {
@@ -54,8 +203,6 @@ func (a *App) refreshDedicated() {
 	}
 	a.dedicatedMu.Lock()
 	if cfg.DedicatedNode != "" && profileErr == nil && (cfg.SubscriptionID == "" || cfg.SubscriptionID != profileID) {
-		// Recheck after waiting for the core lock so a concurrent user selection
-		// cannot be cleared using an older snapshot.
 		currentID, err := a.subscriptionID()
 		a.mu.Lock()
 		changed := err == nil && currentID == profileID && a.cfg.DedicatedNode == cfg.DedicatedNode && a.cfg.SubscriptionID == cfg.SubscriptionID
@@ -106,7 +253,16 @@ func (a *App) refreshDedicated() {
 		owned, _ = a.dedicated.OwnsListener(uint16(port))
 	}
 	a.dedicatedMu.Unlock()
-	ready := clashPresent && running && owned
+	ready := clashPresent && running && owned && !stopped
+
+	// Update clash connection fact before syncing transparent proxy so ModeBlock is
+	// immediately applied if Clash has fully exited.
+	a.mu.Lock()
+	a.state.ClashConnected = clashPresent
+	a.mu.Unlock()
+
+	proxySt, _ := a.syncTransparent(false)
+
 	a.mu.Lock()
 	if a.state.EngineAlive && !running {
 		a.verifySeq.Add(1)
@@ -114,7 +270,7 @@ func (a *App) refreshDedicated() {
 		a.state.Egress.Status = "stale"
 	}
 	a.state.ClashConnected = clashPresent
-	a.state.ClashPort = cfg.ClashPort
+	a.state.ClashPort = clashPort
 	a.state.ConnectMode = cfg.ConnectMode
 	a.state.ControllerAddr = cfg.ControllerAddr
 	a.state.NodeSelected = cfg.DedicatedNode
@@ -128,8 +284,13 @@ func (a *App) refreshDedicated() {
 	a.state.ChannelReady = ready
 	a.state.ChannelStopped = stopped
 	a.state.EngineAlive = running
+	a.state.ProxyActive = proxySt.EngineStarted
+	a.state.ProxyNeedsAuth = proxySt.NeedsElevation
+	a.state.ProxyError = proxySt.LastError
+	a.state.GuardRules = proxySt.ActiveRules
 	a.state.NeedsScript = false
 	a.state.Issues = nil
+	a.state.GuardErrorText = ""
 	a.state.Guard = channel.GuardError
 	a.state.GuardText = "专用通道不可用"
 	switch {
@@ -140,10 +301,25 @@ func (a *App) refreshDedicated() {
 	case cfg.DedicatedNode == "":
 		a.state.GuardText = "未选择节点"
 	case stopped:
-		a.state.GuardText = "专用通道已断开"
+		a.state.Guard = channel.GuardBlocking
+		a.state.GuardText = "专用通道已断开（受管应用已阻断）"
 	case ready && node == cfg.DedicatedNode:
 		a.state.Guard = channel.GuardActive
 		a.state.GuardText = "专用通道已启动"
+	}
+	hasEnabledApps := false
+	for _, app := range cfg.Apps {
+		if app.Enabled {
+			hasEnabledApps = true
+			break
+		}
+	}
+	if hasEnabledApps && !proxySt.EngineStarted {
+		if proxySt.LastError != "" {
+			a.state.GuardErrorText = "透明代理未生效：" + proxySt.LastError
+		} else if proxySt.NeedsElevation {
+			a.state.GuardErrorText = "透明代理尚未授权，已启用应用当前未受管"
+		}
 	}
 	a.state.ChannelDetail = ""
 	a.state.LaunchBlockReason = a.state.GuardText
@@ -153,22 +329,30 @@ func (a *App) refreshDedicated() {
 			app.PackageFamily = discovery.PackageFamily(app.ExePath)
 		}
 		app.ExePath = discovery.ResolvePackageEntry(app.ExePath, app.PackageFamily)
-		v := AppView{Name: app.Name, ExePath: app.ExePath, PackageFamily: app.PackageFamily, Enabled: app.Enabled, Icon: a.iconForPath(app.ExePath), Action: "start"}
-		switch {
-		case !app.Enabled && a.nativeManaged[app.Name] != nil:
-			v.StateText = "已停用，重新打开应用后生效"
-		case !app.Enabled:
-			v.StateText = "未启用"
-		case a.nativeManaged[app.Name] != nil:
-			v.StateText = "已启动，代理效果待验证"
-			v.Action = "open"
-		case len(engine.LivePaths([]string{app.ExePath})) > 0:
-			v.StateText = "需重新启动生效"
-			v.Action = "restart"
-		default:
-			v.StateText = "等待启动"
+		v := AppView{
+			Name:          app.Name,
+			ExePath:       app.ExePath,
+			PackageFamily: app.PackageFamily,
+			Enabled:       app.Enabled,
+			Icon:          a.iconForPath(app.ExePath),
 		}
-		v.State = AppStopped
+		switch {
+		case !app.Enabled:
+			v.State = AppStopped
+			v.StateText = "未启用"
+		case !proxySt.EngineStarted && proxySt.NeedsElevation:
+			v.State = AppUnmanaged
+			v.StateText = "未受管 · 需授权启用"
+		case !proxySt.EngineStarted:
+			v.State = AppUnmanaged
+			v.StateText = "未受管 · 管控未就绪"
+		case ready:
+			v.State = AppIsolated
+			v.StateText = "代理生效中"
+		default:
+			v.State = AppBlocked
+			v.StateText = "已阻断 · 通道不可用"
+		}
 		a.state.Apps = append(a.state.Apps, v)
 	}
 	a.mu.Unlock()
@@ -260,7 +444,7 @@ func (a *App) ApplyNode() (ViewState, error) {
 	name := a.pendingNode
 	previousNode := a.cfg.DedicatedNode
 	listID := a.nodeListSubscriptionID
-	clashPort := a.cfg.ClashPort
+	fallbackPort := a.cfg.ClashPort
 	a.verifySeq.Add(1)
 	a.state.Egress.Stale = a.state.Egress.IP != ""
 	a.state.Egress.Status = "stale"
@@ -273,10 +457,11 @@ func (a *App) ApplyNode() (ViewState, error) {
 	if idErr != nil || listID == "" || listID != currentID {
 		return a.GetState(), fmt.Errorf("订阅已变化，请刷新节点列表后重新选择")
 	}
+	clashPort := a.detectClashProxyPort(fallbackPort)
 	if ok, _ := control.ClashAlive(clashPort); !ok {
 		return a.GetState(), fmt.Errorf("Clash 连接不可用")
 	}
-	result, err := a.startDedicatedNode(name, true, listID)
+	_, err := a.startDedicatedNode(name, true, listID)
 	a.mu.Lock()
 	if err != nil {
 		a.state.NodeError = err.Error()
@@ -287,14 +472,15 @@ func (a *App) ApplyNode() (ViewState, error) {
 			a.state.Egress.IP = ""
 			a.state.Egress.Stale = false
 		}
-		if result.PortChanged {
-			a.state.LastError = "专用端口已变更，已打开的应用需要重新启动才能使用新通道"
-		}
 		a.pendingNode = ""
 		a.state.NodePending = ""
 		a.state.NodeError = ""
+		a.state.ClashConnected = true
 	}
 	a.mu.Unlock()
+	if err == nil {
+		_, _ = a.syncTransparent(false)
+	}
 	a.refresh()
 	if err == nil {
 		go a.updateEgressInfo()
@@ -302,7 +488,8 @@ func (a *App) ApplyNode() (ViewState, error) {
 	return a.GetState(), err
 }
 
-// DisconnectChannel stops only our core and retains the port for reconnection.
+// DisconnectChannel stops only our dedicated core and keeps transparent rules
+// active in BLOCK mode so managed apps never silently fall back.
 func (a *App) DisconnectChannel() (ViewState, error) {
 	a.mu.Lock()
 	a.verifySeq.Add(1)
@@ -315,6 +502,7 @@ func (a *App) DisconnectChannel() (ViewState, error) {
 	a.dedicatedMu.Lock()
 	a.channelStopped = true
 	a.dedicatedMu.Unlock()
+	_, _ = a.syncTransparent(false)
 	a.refresh()
 	return a.GetState(), nil
 }
@@ -322,97 +510,32 @@ func (a *App) DisconnectChannel() (ViewState, error) {
 func (a *App) ConnectChannel() (ViewState, error) {
 	a.mu.Lock()
 	node := a.cfg.DedicatedNode
-	port := a.cfg.ClashPort
+	fallbackPort := a.cfg.ClashPort
 	a.mu.Unlock()
 	if node == "" {
 		return a.GetState(), fmt.Errorf("请先选择节点")
 	}
-	if alive, _ := control.ClashAlive(port); !alive {
+	clashPort := a.detectClashProxyPort(fallbackPort)
+	if alive, _ := control.ClashAlive(clashPort); !alive {
 		return a.GetState(), fmt.Errorf("Clash 连接不可用")
 	}
-	status, err := a.startDedicatedNode(node, false, "")
-	if err != nil {
+	if _, err := a.startDedicatedNode(node, false, ""); err != nil {
 		a.refresh()
 		return a.GetState(), err
 	}
-	if status.PortChanged {
-		a.mu.Lock()
-		a.state.LastError = "专用端口已变更，已打开的应用需要重新启动才能使用新通道"
-		a.mu.Unlock()
-	}
+	a.mu.Lock()
+	a.state.ClashConnected = true
+	a.mu.Unlock()
+	_, _ = a.syncTransparent(false)
 	a.refresh()
 	go a.updateEgressInfo()
 	return a.GetState(), nil
 }
 
+// LaunchApp is retired: ProcCage manages network traffic transparently without
+// acting as an application launcher.
 func (a *App) LaunchApp(name string) (ViewState, error) {
-	a.launchMu.Lock()
-	defer a.launchMu.Unlock()
-	if windows.GetCurrentProcessToken().IsElevated() {
-		return a.GetState(), fmt.Errorf("请以普通用户权限运行 ProcCage 后再启动应用")
-	}
-	a.mu.Lock()
-	var target *config.App
-	for _, app := range a.cfg.Apps {
-		if app.Name == name && app.Enabled {
-			copy := app
-			target = &copy
-			break
-		}
-	}
-	a.mu.Unlock()
-	if target == nil {
-		return a.GetState(), fmt.Errorf("应用不存在或未启用")
-	}
-	if target.PackageFamily == "" {
-		target.PackageFamily = discovery.PackageFamily(target.ExePath)
-	}
-	target.ExePath = discovery.ResolvePackageEntry(target.ExePath, target.PackageFamily)
-	alive, err := engine.LivePathsChecked([]string{target.ExePath})
-	if err != nil {
-		return a.GetState(), fmt.Errorf("无法确认应用是否运行：%w", err)
-	}
-	if len(alive) != 0 {
-		return a.GetState(), fmt.Errorf("应用已运行，请先自行关闭后重新启动")
-	}
-	status, err := a.GetDedicatedStatus()
-	if err != nil || !status.ProcessRunning || !status.ListenerOwned {
-		return a.GetState(), fmt.Errorf("专用通道不可用")
-	}
-	proxy := fmt.Sprintf("http://127.0.0.1:%d", status.Port)
-	args := []string{}
-	base := strings.ToLower(filepath.Base(target.ExePath))
-	if strings.Contains(base, "antigravity") || strings.Contains(base, "codex") || strings.Contains(strings.ToLower(target.Name), "codex") {
-		args = append(args, "--proxy-server="+proxy)
-	}
-	cmd := exec.Command(target.ExePath, args...)
-	cmd.Dir = filepath.Dir(target.ExePath)
-	for _, e := range os.Environ() {
-		key, _, _ := strings.Cut(e, "=")
-		switch strings.ToUpper(key) {
-		case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY":
-			continue
-		}
-		cmd.Env = append(cmd.Env, e)
-	}
-	cmd.Env = append(cmd.Env, "HTTP_PROXY="+proxy, "HTTPS_PROXY="+proxy, "ALL_PROXY="+proxy, "NO_PROXY=")
-	if err := cmd.Start(); err != nil {
-		return a.GetState(), err
-	}
-	a.mu.Lock()
-	a.nativeManaged[name] = cmd
-	a.mu.Unlock()
-	go func() {
-		_ = cmd.Wait()
-		a.mu.Lock()
-		if a.nativeManaged[name] == cmd {
-			delete(a.nativeManaged, name)
-		}
-		a.mu.Unlock()
-		a.refresh()
-	}()
-	a.refresh()
-	return a.GetState(), nil
+	return a.GetState(), fmt.Errorf("ProcCage 已采用透明代理，无需从此启动应用，请按原有方式直接打开")
 }
 
 func (a *App) StopApp(name string) (ViewState, error) {
@@ -454,8 +577,12 @@ func (a *App) shutdown() error {
 		return nil
 	}
 	close(a.stopCh)
+	var proxyErr error
+	if a.proxyMgr != nil {
+		proxyErr = a.proxyMgr.Close()
+	}
 	a.dedicatedMu.Lock()
-	err := a.dedicated.Stop()
+	coreErr := a.dedicated.Stop()
 	a.dedicatedPort, a.dedicatedNode = 0, ""
 	a.dedicatedMu.Unlock()
 	if a.tray != nil {
@@ -464,5 +591,8 @@ func (a *App) shutdown() error {
 	if a.ctx != nil {
 		runtime.Quit(a.ctx)
 	}
-	return err
+	if coreErr != nil {
+		return coreErr
+	}
+	return proxyErr
 }

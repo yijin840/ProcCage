@@ -22,6 +22,7 @@ import (
 	"ProcCage/internal/launcher"
 	"ProcCage/internal/mihomo"
 	"ProcCage/internal/relay"
+	"ProcCage/internal/transparent"
 	"ProcCage/internal/tray"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
@@ -143,6 +144,9 @@ type ViewState struct {
 	SystemProxy    bool   `json:"systemProxy"`
 	EngineAlive    bool   `json:"engineAlive"`
 	GuardRules     int    `json:"guardRules"`
+	ProxyActive    bool   `json:"proxyActive"`
+	ProxyNeedsAuth bool   `json:"proxyNeedsAuth"`
+	ProxyError     string `json:"proxyError"`
 
 	Apps        []AppView  `json:"apps"`
 	Egress      EgressView `json:"egress"`
@@ -151,6 +155,12 @@ type ViewState struct {
 	Version     string     `json:"version"`
 	// MigrationNote reports a one-time configuration consolidation.
 	MigrationNote string `json:"migrationNote"`
+}
+
+type transparentController interface {
+	Sync(ctx context.Context, spec transparent.ApplySpec, allowElevation bool) (transparent.Status, error)
+	Status() transparent.Status
+	Close() error
 }
 
 // App 是绑定到前端的后端对象
@@ -162,6 +172,8 @@ type App struct {
 	egressMu       sync.Mutex
 	launchMu       sync.Mutex
 	dedicatedMu    sync.Mutex
+	proxyMu        sync.Mutex
+	proxyMgr       transparentController
 	dedicated      mihomo.DedicatedCore
 	dedicatedPort  int
 	preferredPort  int
@@ -238,6 +250,7 @@ func NewApp() *App {
 		binDir:        binDir,
 		store:         config.NewStore(cfgDir),
 		firewall:      fallback.New(),
+		proxyMgr:      transparent.NewManager(binDir, filepath.Join(cfgDir, "logs", "transparent-helper.log")),
 		state:         ViewState{Apps: []AppView{}, NodeMembers: []string{}},
 		stopCh:        make(chan struct{}),
 		managed:       map[string]*launcher.Process{},
@@ -345,6 +358,7 @@ func (a *App) startup(ctx context.Context) {
 		}
 	}
 	a.winVisible.Store(true)
+	runtime.OnFileDrop(ctx, a.handleFileDrop)
 	// The tray's 退出 goes through the same guarded path as the button. A refused
 	// quit brings the window forward and reports why, instead of appearing to do
 	// nothing.
