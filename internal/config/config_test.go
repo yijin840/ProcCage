@@ -13,7 +13,7 @@ func TestStoreRoundTripAndReplace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.ClashPort != 7897 || !cfg.KillSwitch {
+	if cfg.ClashPort != 7897 || cfg.KillSwitch {
 		t.Fatalf("bad defaults: %+v", cfg)
 	}
 	cfg.Apps = append(cfg.Apps, App{Name: "sample", ExePath: filepath.Join(dir, "sample.exe"), Enabled: true, Processes: []string{"sample.exe"}})
@@ -48,9 +48,9 @@ func TestCorruptConfigReturnsError(t *testing.T) {
 // The three protection switches are forced on. A config file that disabled them
 // (older build, hand edit) must be repaired on load rather than honoured, and
 // the default connect mode must be auto so no manual fields appear.
-func TestNormalizeForcesProtectionSwitches(t *testing.T) {
+func TestNormalizeDisablesLegacyProtectionSwitches(t *testing.T) {
 	s := NewStore(t.TempDir())
-	raw := `{"clash_port":7897,"connect_mode":"","kill_switch":false,"block_udp":false,"block_ipv6":false,"apps":null}`
+	raw := `{"clash_port":7897,"connect_mode":"","kill_switch":true,"block_udp":true,"block_ipv6":true,"apps":null}`
 	if err := os.WriteFile(s.Path(), []byte(raw), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -58,8 +58,8 @@ func TestNormalizeForcesProtectionSwitches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !cfg.KillSwitch || !cfg.BlockUDP || !cfg.BlockIPv6 {
-		t.Fatalf("protection switches must be forced on, got %+v", cfg)
+	if cfg.KillSwitch || cfg.BlockUDP || cfg.BlockIPv6 {
+		t.Fatalf("legacy switches must be disabled, got %+v", cfg)
 	}
 	if cfg.ConnectMode != ModeAuto {
 		t.Fatalf("empty connect mode must normalize to auto, got %q", cfg.ConnectMode)

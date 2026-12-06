@@ -394,6 +394,23 @@ html { scrollbar-width: thin; scrollbar-color: #333c46 transparent; }
 /* ---- settings: flex column so the footer sits at the bottom without a gap ---- */
 .settings-view { display: flex; flex-direction: column; gap: 9px; height: 100%; overflow: hidden; }
 .settings-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 9px; padding-right: 2px; }
+.node-row[hidden], [hidden] { display: none !important; }
+.node-mark { background: transparent !important; border: 1px solid #8795a2; width: 10px; height: 10px; border-radius: 50%; }
+.node-row.current .node-mark, .node-row.pending .node-mark { border-color: #9cb9f4; box-shadow: inset 0 0 0 2px #1c222a; background: #9cb9f4 !important; }
+.search-input, .field select { width: 100%; min-width: 0; padding: 8px; color: #e8edf2; background: #252e38; border: 1px solid #394553; border-radius: 7px; outline: none; }
+.add-view { overflow: hidden; padding-top: 3px; }
+.compact-list { flex: 1 1 auto; max-height: none; min-height: 0; overflow-x: hidden; }
+.pick-row.compact { flex: none; flex-direction: row; min-width: 0; max-width: 100%; }
+.pick-main { overflow: hidden; }
+.pick-name, .pick-path { display: block; min-width: 0; max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.added-tag { color: #8997a5; white-space: nowrap; font-size: 11px; }
+.settings-body .card { flex: none; display: flex; flex-direction: column; gap: 8px; }
+.list-card { flex: 0 1 auto; max-height: 45vh; }
+.list-body { flex: 0 1 auto; }
+.experimental { font-size: 9px; color: #9aa7b4; font-weight: normal; }
+.settings-icon { font-size: 16px; }
+.icon-btn:disabled { opacity: .35; cursor: default; }
+.toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); z-index: 50; max-width: 90%; padding: 8px 14px; border-radius: 8px; background: #34443f; color: #e8f8ef; box-shadow: 0 4px 18px #0008; white-space: nowrap; }
 .settings-foot {
   flex: none; display: flex; flex-direction: column; gap: 6px;
   border-top: 1px solid #2a313a; padding-top: 8px;

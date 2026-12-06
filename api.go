@@ -55,24 +55,6 @@ func (a *App) readManagedGroup() (*mihomo.Group, error) {
 func (a *App) ToggleApp(name string, enabled bool) ViewState {
 	a.launchMu.Lock()
 	defer a.launchMu.Unlock()
-	if !enabled {
-		a.mu.Lock()
-		var target *config.App
-		for _, app := range a.cfg.Apps {
-			if app.Name == name {
-				copy := app
-				target = &copy
-				break
-			}
-		}
-		a.mu.Unlock()
-		if target != nil {
-			if err := ensureAppStopped(*target); err != nil {
-				a.setError(err.Error())
-				return a.GetState()
-			}
-		}
-	}
 	a.mu.Lock()
 	for i := range a.cfg.Apps {
 		if a.cfg.Apps[i].Name == name {
@@ -84,7 +66,6 @@ func (a *App) ToggleApp(name string, enabled bool) ViewState {
 		a.state.LastError = "保存配置失败: " + err.Error()
 	}
 	a.mu.Unlock()
-	_ = a.ensureGuard()
 	a.refresh()
 	return a.GetState()
 }
@@ -114,6 +95,10 @@ func (a *App) AddApp(name, exePath string, scanDir bool) ViewState {
 	}
 
 	name = strings.TrimSpace(name)
+	family := discovery.PackageFamily(exePath)
+	if found, ok := discovery.Classify(exePath); ok && found.PackageFamily != "" {
+		exePath, name, family = found.ExePath, found.Name, found.PackageFamily
+	}
 	if name == "" {
 		name = strings.TrimSuffix(filepath.Base(exePath), filepath.Ext(exePath))
 	}
@@ -124,20 +109,29 @@ func (a *App) AddApp(name, exePath string, scanDir bool) ViewState {
 	a.mu.Lock()
 	// A duplicate path would produce a second row managing the same files.
 	for _, existing := range a.cfg.Apps {
-		if strings.EqualFold(existing.ExePath, exePath) {
+		existingFamily := existing.PackageFamily
+		if existingFamily == "" {
+			existingFamily = discovery.PackageFamily(existing.ExePath)
+		}
+		if strings.EqualFold(existing.ExePath, exePath) || (family != "" && strings.EqualFold(existingFamily, family)) {
 			a.state.LastError = "该应用已在列表中"
+			a.mu.Unlock()
+			return a.GetState()
+		}
+		if strings.EqualFold(existing.Name, name) {
+			a.state.LastError = "已有同名应用，请选择可区分的名称"
 			a.mu.Unlock()
 			return a.GetState()
 		}
 	}
 	a.cfg.Apps = append(a.cfg.Apps, config.App{
-		Name: name, ExePath: exePath, Enabled: true, ScanDir: scanDir, Processes: procs,
+		Name: name, ExePath: exePath, PackageFamily: family, Enabled: true, ScanDir: scanDir, Processes: procs,
 	})
 	if err := a.store.Save(a.cfg); err != nil {
 		a.state.LastError = "保存配置失败: " + err.Error()
 	}
 	a.mu.Unlock()
-	a.reconcile()
+	a.refresh()
 	return a.GetState()
 }
 
@@ -154,31 +148,6 @@ func (a *App) AddApp(name, exePath string, scanDir bool) ViewState {
 func (a *App) RemoveApp(name string) (ViewState, error) {
 	a.launchMu.Lock()
 	defer a.launchMu.Unlock()
-	a.mu.Lock()
-	proc := a.managed[name]
-	var target *config.App
-	for _, app := range a.cfg.Apps {
-		if app.Name == name {
-			copy := app
-			target = &copy
-			break
-		}
-	}
-	a.mu.Unlock()
-
-	if proc != nil {
-		if !a.gracefulStop(proc) {
-			return a.GetState(), fmt.Errorf("%s 仍在运行，已取消移除。请先保存工作并正常关闭该应用。", name)
-		}
-		a.mu.Lock()
-		delete(a.managed, name)
-		a.mu.Unlock()
-	}
-	if target != nil {
-		if err := ensureAppStopped(*target); err != nil {
-			return a.GetState(), err
-		}
-	}
 
 	a.mu.Lock()
 	out := a.cfg.Apps[:0]
@@ -192,7 +161,7 @@ func (a *App) RemoveApp(name string) (ViewState, error) {
 		a.state.LastError = "保存配置失败: " + err.Error()
 	}
 	a.mu.Unlock()
-	a.reconcile()
+	a.refresh()
 	return a.GetState(), nil
 }
 
@@ -243,9 +212,10 @@ func (a *App) DiscoveredApps() []AppView {
 	var out []AppView
 	for _, app := range discoveryRunning() {
 		out = append(out, AppView{
-			Name:    app.Name,
-			ExePath: app.ExePath,
-			Enabled: true,
+			Name:          app.Name,
+			ExePath:       app.ExePath,
+			PackageFamily: app.PackageFamily,
+			Enabled:       true,
 			// The add page shows the real icon so a discovered row is
 			// recognisable at a glance, the same way the managed list does.
 			Icon: a.iconForPath(app.ExePath),
@@ -262,7 +232,7 @@ func (a *App) DiscoveredApps() []AppView {
 // before it. If any step fails the launch is refused outright: an application
 // that runs without the hook and without guard rules would be a direct
 // connection, which is the failure this product exists to prevent.
-func (a *App) LaunchApp(name string) (ViewState, error) {
+func (a *App) legacyLaunchApp(name string) (ViewState, error) {
 	a.launchMu.Lock()
 	defer a.launchMu.Unlock()
 
@@ -354,7 +324,7 @@ func (a *App) currentClashPort() int {
 // timeout followed by proc.Kill() that used to live here meant a "stop" click
 // could silently destroy unsaved work; a process that does not close is now
 // reported back to the user, who can save and close it themselves.
-func (a *App) StopApp(name string) (ViewState, error) {
+func (a *App) legacyStopApp(name string) (ViewState, error) {
 	a.mu.Lock()
 	proc := a.managed[name]
 	a.mu.Unlock()
@@ -433,7 +403,7 @@ func (a *App) GetNodeGroup() ViewState {
 	return a.GetState()
 }
 
-func (a *App) refreshNodeGroup() {
+func (a *App) legacyRefreshNodeGroup() {
 	group, err := a.readManagedGroup()
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -469,7 +439,7 @@ func (a *App) SelectNode(name string) ViewState {
 		}
 		if !found {
 			a.mu.Lock()
-			a.state.NodeError = "该节点不属于专用组"
+			a.state.NodeError = "节点列表中没有该节点，请刷新后重试"
 			a.mu.Unlock()
 			return a.GetState()
 		}
@@ -477,6 +447,7 @@ func (a *App) SelectNode(name string) ViewState {
 	a.mu.Lock()
 	a.pendingNode = name
 	a.state.NodePending = name
+	a.state.NodeError = ""
 	a.mu.Unlock()
 	a.notifyFrontend()
 	return a.GetState()
@@ -488,7 +459,7 @@ func (a *App) SelectNode(name string) ViewState {
 // first, switch the group, verify the new channel, and only then resume. Doing
 // it the other way round would let connections keep leaving through the node
 // the user just replaced.
-func (a *App) ApplyNode() (ViewState, error) {
+func (a *App) legacyApplyNode() (ViewState, error) {
 	a.switching.Store(true)
 	defer a.switching.Store(false)
 
@@ -611,7 +582,7 @@ func (a *App) ApplyNode() (ViewState, error) {
 
 // SetConfig applies a settings change. The protection switches are not
 // settable: they are forced on and any attempt to change them is ignored.
-func (a *App) SetConfig(patch map[string]interface{}) ViewState {
+func (a *App) legacySetConfig(patch map[string]interface{}) ViewState {
 	a.mu.Lock()
 	relayChanged := false
 
@@ -845,7 +816,7 @@ func scheduledTaskExists(name string) bool {
 // immediately before runtime.Quit would never be read. The guard rules stay,
 // because deleting them would turn a blocked application into one with
 // unrestricted network access.
-func (a *App) Quit() error {
+func (a *App) legacyQuit() error {
 	a.launchMu.Lock()
 	defer a.launchMu.Unlock()
 	hosted := a.hostedNames()
@@ -867,7 +838,7 @@ func (a *App) Quit() error {
 // alive, ProcCage refuses to exit and keeps running with its rules intact.
 // Exiting anyway while a blocked process survived would leave that process with
 // no guard and no relay - the worst of both states.
-func (a *App) ForceQuit() error {
+func (a *App) legacyForceQuit() error {
 	a.launchMu.Lock()
 	defer a.launchMu.Unlock()
 	a.mu.Lock()
@@ -933,7 +904,7 @@ func (a *App) hostedNames() []string {
 // Both callers have already established that no managed process is alive, which
 // is what makes removing the guard rules safe. A process that outlives a close
 // request never reaches here, so its rules are never deleted underneath it.
-func (a *App) shutdown() error {
+func (a *App) legacyShutdown() error {
 	if !a.closing.CompareAndSwap(false, true) {
 		return nil
 	}

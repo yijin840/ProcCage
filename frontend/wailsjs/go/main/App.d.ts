@@ -37,6 +37,8 @@ export function LaunchApp(arg1:string):Promise<main.ViewState>;
 
 export function OpenConfigDir():Promise<void>;
 
+export function OpenLogDir():Promise<void>;
+
 export function PickExe():Promise<string>;
 
 export function Quit():Promise<void>;

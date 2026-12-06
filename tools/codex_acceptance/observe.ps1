@@ -6,8 +6,6 @@ New-Item -ItemType Directory -Force -Path $outputDir | Out-Null
 $log = Join-Path $outputDir ('codex-observe-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.log')
 $deadline = (Get-Date).AddMinutes($MaxMinutes)
 $seen = @{}
-$lastGuard = @{}
-$nextGuardCheck = [DateTime]::MinValue
 $lastActors = ''
 $started = $false
 function Record([string]$message) { Add-Content -LiteralPath $log -Value ((Get-Date -Format 'o') + ' ' + $message) -Encoding UTF8 }
@@ -43,22 +41,7 @@ try {
                     Record "process pid=$id parent=$($p.ParentProcessId) name=$($p.Name) path=$($p.ExecutablePath)"
                     $seen[$identity] = $true
                 }
-                if ((Get-Date) -ge $nextGuardCheck) {
-                    $checker = Join-Path $root 'guard_status.exe'
-                    if ($p.ExecutablePath -and (Test-Path -LiteralPath $checker)) {
-                        $savedPreference = $ErrorActionPreference
-                        $ErrorActionPreference = 'Continue'
-                        try { $status = & $checker $p.ExecutablePath 2>&1 | Out-String }
-                        finally { $ErrorActionPreference = $savedPreference }
-                        $status = $status.Trim()
-                    } else { $status = 'unavailable' }
-                    if (-not $lastGuard.ContainsKey($identity) -or $lastGuard[$identity] -ne $status) {
-                        Record "wfp_definition_snapshot pid=$id $status"
-                        $lastGuard[$identity] = $status
-                    }
-                }
             }
-            if ((Get-Date) -ge $nextGuardCheck) { $nextGuardCheck = (Get-Date).AddSeconds(10) }
             $tcp = @(Get-NetTCPConnection -ErrorAction SilentlyContinue | Where-Object { $tracked.ContainsKey([int]$_.OwningProcess) })
             foreach ($c in $tcp) { Record "tcp pid=$($c.OwningProcess) state=$($c.State) local=$($c.LocalAddress):$($c.LocalPort) remote=$($c.RemoteAddress):$($c.RemotePort)" }
         } elseif ($started) {

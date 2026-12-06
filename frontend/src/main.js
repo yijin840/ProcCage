@@ -2,8 +2,8 @@ import './style.css';
 import mark from './assets/mark.svg';
 import {
   GetState, RefreshEgress, GetNodeGroup, SelectNode, ApplyNode, AddApp,
-  ScanPreview, RemoveApp, SetConfig, OpenConfigDir, Quit,
-  LaunchApp, StopApp, DiscoveredApps, InspectResiduals, CleanResiduals, PickExe, ClearError, ForceQuit, ExtensionScript, FocusApp
+  ScanPreview, RemoveApp, SetConfig, OpenConfigDir, OpenLogDir, Quit,
+  LaunchApp, StopApp, ToggleApp, DiscoveredApps, InspectResiduals, CleanResiduals, PickExe, ClearError, ForceQuit, ExtensionScript, FocusApp
 } from '../wailsjs/go/main/App';
 import { EventsOn, WindowHide } from '../wailsjs/runtime/runtime';
 
@@ -18,6 +18,17 @@ let busy = '';
 let addDraft = { exePath: '', name: '', scanDir: true, procs: [], icon: '' };
 let residual = null;
 let discovered = [];
+let nodeSearch = '';
+let nodeScroll = null;
+let appSearch = '';
+let selectedApps = new Set();
+let notice = '';
+let noticeTimer;
+function toast(message) {
+  notice = message;
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => { notice = ''; if (!overlay && view === 'main') render(); }, 2800);
+}
 
 // Fallback tile when an executable has no extractable icon. The backend returns
 // an empty icon string rather than a placeholder image, so the drawn default is
@@ -41,9 +52,8 @@ function guardClass(g) {
 }
 
 function guardLabel(g) {
-  if (g === 'active') return '保护中';
-  if (g === 'blocking') return '已阻断';
-  return '异常';
+  if (g === 'active') return '通道已启动';
+  return '通道未就绪';
 }
 
 function render() {
@@ -51,6 +61,8 @@ function render() {
     app.innerHTML = '<div class="boot">正在检测…</div>';
     return;
   }
+  const oldScroll = document.querySelector('.node-scroll');
+  if (oldScroll) nodeScroll = oldScroll.scrollTop;
   document.querySelectorAll('.sheet-mask, .row-menu').forEach(m => m.remove());
   if (view === 'add') renderAdd();
   else if (view === 'settings') renderSettings();
@@ -59,6 +71,11 @@ function render() {
   else if (overlay === 'egress') renderEgressSheet();
   else if (overlay === 'connect') renderConnectSheet();
   bindEvents();
+  const list = document.querySelector('.node-scroll');
+  if (list) {
+    if (nodeScroll !== null) list.scrollTop = nodeScroll;
+    else list.querySelector('.current')?.scrollIntoView({block:'center'});
+  }
 }
 
 // ---- main ----
@@ -80,25 +97,25 @@ function renderMain() {
     // One primary action per row: open when already hosted, restart when
     // unmanaged or blocked, start when stopped. The action name comes from the
     // backend so the button can never claim something the backend would refuse.
-    const label = a.action === 'open' ? '打开' : (a.action === 'restart' ? '重启隔离' : '启动');
+    const label = '启动';
     // Interaction-level disable. Only actions that need the network channel are
     // gated: opening an already-running application does not, so disabling it
     // would be a lie about why. The backend still re-checks every launch.
     const needsChannel = a.action !== 'open';
-    const blocked = (needsChannel && !ready) || busy === a.name;
+    const blocked = !a.enabled || a.action === 'open' || a.action === 'restart' || (needsChannel && !ready) || busy === a.name;
     const title = a.action === 'open'
       ? '应用正在受管运行，点击置前窗口'
       : (!ready
         ? `通道未就绪：${state.launchBlockReason || '无法启动'}`
         : (a.action === 'restart' ? '重启并进入隔离' : '通过 ProcCage 启动'));
+    const status = !a.enabled ? '未启用' : a.action === 'restart' ? '需重启生效' : a.action === 'open' ? (ready ? '已托管启动' : '通道不可用') : !ready ? (state.nodeSelected ? '通道不可用' : '请先选择节点') : '未运行';
     return `<div class="app-row">
       <div class="app-icon">${iconTile(a)}</div>
       <div class="app-main">
-        <div class="app-name" title="${esc(a.exePath)}">${esc(a.name)}</div>
-        <div class="app-state ${esc(a.state)}">${esc(a.stateText)}</div>
+        <div class="app-name" title="${esc(a.exePath)}">${esc(a.name)} <span class="experimental">实验性</span></div>
+        <div class="app-state ${esc(a.state)}">${esc(status)}</div>
       </div>
-      <button class="row-action ${esc(a.action)}" data-run="${esc(a.name)}" data-action="${esc(a.action)}"
-        ${blocked ? 'disabled' : ''} title="${esc(title)}">${busy === a.name ? '…' : label}</button>
+      ${a.action === 'start' && a.enabled ? `<button class="row-action start" data-run="${esc(a.name)}" data-action="start" ${blocked ? 'disabled' : ''} title="${esc(title)}">${busy === a.name ? '…' : label}</button>` : ''}
       <button class="row-more" data-menu="${esc(a.name)}" aria-label="更多">···</button>
     </div>`;
   }).join('');
@@ -143,8 +160,8 @@ function renderMain() {
   const channelCard = `<div class="channel-card">
     <div class="ch-head">
       <span class="ch-title">专用通道</span>
-      <span class="ch-port">${state.nodePort ? ':' + state.nodePort : '未建立'}</span>
-      <button class="link-btn" data-act="open-nodes">切换节点</button>
+      <span class="ch-port">${state.nodeSelected ? esc(state.guardText || '') : ''}</span>
+      <button class="link-btn" data-act="open-nodes">${state.nodeSelected ? '切换节点' : '选择节点'}</button>
     </div>
     <div class="ch-node">
       <span class="ch-label">节点</span>
@@ -155,10 +172,10 @@ function renderMain() {
         <span class="ch-label">出口</span>
         <span class="ch-ip ${state.egress.stale ? 'stale' : ''}">${esc(state.egress.ip || '未知')}</span>
         ${state.egress.stale ? '<span class="tag-stale">过期</span>' : ''}
-        <span class="ch-region">${esc(state.egress.region || '—')}</span>
-        <button class="icon-btn" data-act="refresh-egress" title="刷新出口">↻</button>
+        <span class="ch-region">${esc(state.egress.region || '')}</span>
+        <button class="icon-btn" data-act="refresh-egress" title="刷新出口" ${ready ? '' : 'disabled'}>↻</button>
       </div>
-      <div class="ch-meta">${esc(egressLine(state.egress))}</div>
+      <div class="ch-meta">${state.nodeSelected ? esc(egressLine(state.egress)) : ''}</div>
     </div>
   </div>`;
 
@@ -168,16 +185,17 @@ function renderMain() {
         <div class="brand"><img class="brand-mark" src="${mark}" alt=""/><span>ProcCage</span></div>
         <div class="header-actions">
           <span class="clash-pill ${state.clashConnected ? 'on' : 'off'}">Clash ${state.clashConnected ? '已连接' : '未连接'}</span>
+          <button class="window-close settings-icon" data-act="settings" title="设置">⚙</button>
           <button class="window-close" data-act="hide" title="隐藏到托盘">×</button>
         </div>
       </div>
 
-      ${issueBlock}
-      ${initMode ? initCard : channelCard}
+      ${g === 'active' || (state.clashConnected && !state.nodeSelected) ? '' : issueBlock}
+      ${channelCard}
 
       <div class="list-card">
         <div class="list-head">
-          <span>隔离应用</span>
+          <span>应用列表</span>
           <button class="link-btn" data-act="add">+ 添加应用</button>
         </div>
         <div class="list-body">
@@ -185,21 +203,18 @@ function renderMain() {
         </div>
       </div>
 
-      <div class="footer">
-        <div class="guard-chip ${guardClass(g)}"><span class="guard-dot"></span>${guardLabel(g)}</div>
-        <div class="footer-spacer"></div>
-        <button class="foot-btn" data-act="settings">设置</button>
-        <button class="foot-btn quit" data-act="quit">退出</button>
-      </div>
-
       ${state.migrationNote ? `<div class="note-bar">${esc(state.migrationNote)}</div>` : ''}
       ${state.guardErrorText ? `<div class="err-bar">${esc(state.guardErrorText)}</div>` : ''}
       ${state.lastError ? `<div class="err-bar">${esc(state.lastError)}</div>` : ''}
+      ${notice ? `<div class="toast">${esc(notice)}</div>` : ''}
     </div>`;
 }
 
 function egressLine(e) {
   if (!e) return '';
+  if (e.status === 'checking') return '正在检测出口…';
+  if (e.status === 'stale') return '出口数据已过期';
+  if (e.status === 'failed') return e.error || '出口检测失败';
   const parts = [];
   if (e.city) parts.push(e.city);
   if (e.org) parts.push(e.org);
@@ -213,7 +228,7 @@ function egressLine(e) {
 
 function renderNodeSheet() {
   const members = state.nodeMembers || [];
-  const selected = state.nodeSelected || '';
+  const selected = state.activeNode || '';
   const pending = state.nodePending || '';
 
   let body;
@@ -236,21 +251,22 @@ function renderNodeSheet() {
     const items = members.map(n => {
       const cur = n === selected;
       const pen = n === pending;
-      return `<button class="node-row ${cur ? 'current' : ''} ${pen ? 'pending' : ''}" data-node="${esc(n)}">
+      return `<button class="node-row ${cur ? 'current' : ''} ${pen ? 'pending' : ''}" data-node="${esc(n)}" ${n.toLocaleLowerCase().includes(nodeSearch.toLocaleLowerCase()) ? '' : 'hidden'}>
         <span class="node-mark"></span>
         <span class="node-name">${esc(n)}</span>
         ${cur ? '<span class="node-badge">当前</span>' : (pen ? '<span class="node-badge pending">待应用</span>' : '')}
       </button>`;
     }).join('');
     body = `<div class="node-scroll">${items}</div>
-      <div class="sheet-note">点击仅高亮选中，需按「应用节点」才生效。</div>
+      ${state.nodeError ? `<div class="warn-line bad">${esc(state.nodeError)}</div>` : ''}
       <div class="sheet-actions">
         <button class="btn" data-act="close-overlay">取消</button>
-        <button class="btn primary" data-act="apply-node" ${pending && pending !== selected ? '' : 'disabled'}>应用节点</button>
+        <button class="btn primary" data-act="apply-node" ${pending && (pending !== selected || !state.channelReady) && busy !== 'node' ? '' : 'disabled'}>${busy === 'node' ? '正在切换…' : '应用节点'}</button>
       </div>`;
   }
   app.insertAdjacentHTML('beforeend', `<div class="sheet-mask"><div class="sheet">
     <div class="sheet-head"><span>节点选择</span><button class="window-close" data-act="close-overlay">×</button></div>
+    <input id="nodeSearch" class="search-input" placeholder="搜索节点" value="${esc(nodeSearch)}"/>
     ${body}
   </div></div>`);
 }
@@ -268,13 +284,14 @@ function renderEgressSheet() {
     ['检测时间', e.checkedAt || '—'],
   ].map(([k, v]) => `<div class="kv"><span class="k">${k}</span><span class="v">${esc(v)}</span></div>`).join('');
 
-  const stale = e.stale ? '<div class="warn-line">以下为上次成功结果，本次查询失败。</div>' : '';
+  const stale = e.stale ? '<div class="warn-line">以下是上次成功结果，当前数据已过期。</div>' : '';
   const err = e.error ? `<div class="warn-line">${esc(e.error)}</div>` : '';
   const verify = e.verifyError ? `<div class="warn-line bad">出口通道验证失败：${esc(e.verifyError)}</div>` : '';
+  const status = ({checking:'正在检测', success:'检测成功', failed:'检测失败', stale:'数据过期'})[e.status] || '尚未检测';
 
   app.insertAdjacentHTML('beforeend', `<div class="sheet-mask"><div class="sheet">
     <div class="sheet-head"><span>出口详情</span><button class="window-close" data-act="close-overlay">×</button></div>
-    ${stale}${err}${verify}
+    <div class="sheet-note">${status}</div>${stale}${err}${verify}
     <div class="kv-list">${rows}</div>
     <div class="sheet-actions">
       <button class="btn" data-act="copy-ip">复制 IP</button>
@@ -292,10 +309,10 @@ function renderConnectSheet() {
       <button class="seg-btn ${manual ? 'on' : ''}" data-mode="manual">手动配置</button>
     </div>
     ${manual ? `
-      <div class="field"><label>专用端口</label><input id="nodePort" value="${state.nodePort || 7898}" inputmode="numeric"/></div>
       <div class="field"><label>控制地址</label><input id="ctrlAddr" placeholder="127.0.0.1:9090" value="${esc(state.controllerAddr || '')}"/></div>
+      <div class="field"><label>控制密钥（可选）</label><input id="ctrlSecret" type="password" placeholder="留空保留当前密钥"/></div>
       <div class="sheet-note">仅在自动识别失败时填写。控制接口无法自动发现时，填入本机循环地址。</div>
-    ` : `<div class="sheet-note">自动识别本机 Clash 控制接口与专用端口，无需填写。</div>`}
+    ` : `<div class="sheet-note">自动识别本机 Clash 控制接口。</div>`}
     <div class="sheet-actions">
       <button class="btn" data-act="close-overlay">取消</button>
       <button class="btn primary" data-act="save-connect">保存</button>
@@ -305,115 +322,44 @@ function renderConnectSheet() {
 
 // ---- add ----
 
+function appKey(a) { return (a.packageFamily || a.exePath || '').toLowerCase(); }
 function renderAdd() {
-  // Discovery only reuses the existing scan; it recognises a fixed set of
-  // applications and does not walk the whole machine.
-  const list = discovered.length
-    ? discovered.map(d => `<button class="pick-row${addDraft.exePath === d.exePath ? ' selected' : ''}" data-pick="${esc(d.exePath)}" data-pick-name="${esc(d.name)}">
-        <span class="pick-icon">${d.icon ? `<img src="${d.icon}" alt=""/>` : esc((d.name || '?').charAt(0).toUpperCase())}</span>
-        <span class="pick-main">
-          <span class="pick-name">${esc(d.name)}</span>
-          <span class="pick-path" title="${esc(d.exePath)}">${esc(d.exePath)}</span>
-        </span>
-      </button>`).join('')
-    : '<div class="sheet-empty">未发现正在运行的可识别应用，请用下方按钮手动选择 .exe</div>';
-
-  const procs = addDraft.procs.map(p => `<div class="proc-item">${esc(p)}</div>`).join('');
-
-  app.innerHTML = `
-    <div class="view active scroll-page">
-      <div class="page-head">
-        <button class="back" data-act="back">←</button><span>添加应用</span>
-        <button class="window-close" data-act="hide">×</button>
-      </div>
-
-      <div class="card">
-        <div class="card-title">从正在运行的应用选择</div>
-        <div class="pick-list">${list}</div>
-        <button class="btn" data-act="pick">手动选择 .exe</button>
-      </div>
-
-      ${addDraft.exePath ? `<div class="card">
-        <div class="card-title">已选择</div>
-        <div class="chosen">
-          <span class="pick-icon">${addDraft.icon ? `<img src="${addDraft.icon}" alt=""/>` : esc((addDraft.name || '?').charAt(0).toUpperCase())}</span>
-          <div class="chosen-main">
-            <div class="chosen-name">${esc(addDraft.name)}</div>
-            <details class="fold inline"><summary>查看路径</summary><div class="chosen-path">${esc(addDraft.exePath)}</div></details>
-          </div>
-        </div>
-        <details class="fold">
-          <summary>关联进程与保护边界（${addDraft.procs.length} 个）</summary>
-          <div class="proc-list">${procs}</div>
-          <div class="sheet-note">只包含该应用自身目录内的专属子进程。node.exe / git.exe / python.exe 等共享工具不会被阻断，因此也不列入保护范围。</div>
-        </details>
-        <div class="sheet-note">添加仅保存配置，不会自动启动该应用。</div>
-      </div>` : ''}
-
-      <div class="sheet-actions">
-        <button class="btn" data-act="back">取消</button>
-        <button class="btn primary" data-act="confirm-add" ${addDraft.exePath ? '' : 'disabled'}>确认添加</button>
-      </div>
-    </div>`;
+  const added = new Set((state.apps || []).map(appKey));
+  const items = discovered.filter(d => (d.name + ' ' + d.exePath).toLowerCase().includes(appSearch.toLowerCase()));
+  const rows = items.map(d => {
+    const key = appKey(d), exists = added.has(key), checked = selectedApps.has(key);
+    return `<label class="pick-row compact ${checked ? 'selected' : ''}">
+      <span class="pick-icon">${d.icon ? `<img src="${esc(d.icon)}" alt=""/>` : esc((d.name || '?').charAt(0))}</span>
+      <span class="pick-main"><span class="pick-name">${esc(d.name || '未知应用')}</span><span class="pick-path" title="${esc(d.exePath)}">${esc(d.exePath)}</span></span>
+      ${exists ? '<span class="added-tag">已添加</span>' : `<input type="checkbox" data-app-key="${esc(key)}" ${checked ? 'checked' : ''}/>`}
+    </label>`;
+  }).join('');
+  app.innerHTML = `<div class="view active add-view">
+    <div class="page-head"><button class="back" data-act="back">←</button><span>添加应用</span><button class="window-close" data-act="hide">×</button></div>
+    <input id="appSearch" class="search-input" placeholder="搜索应用" value="${esc(appSearch)}"/>
+    <div class="pick-list compact-list">${rows || '<div class="sheet-empty">没有匹配的应用，可手动选择 EXE</div>'}</div>
+    <button class="btn" data-act="pick">手动选择 EXE</button>
+    <div class="sheet-actions"><button class="btn" data-act="back">取消</button><button class="btn primary" data-act="confirm-add" ${selectedApps.size ? '' : 'disabled'}>添加所选应用（${selectedApps.size}）</button></div>
+  </div>`;
 }
 
 // ---- settings ----
 
 function renderSettings() {
-  const res = residual;
-  app.innerHTML = `
-    <div class="view active settings-view">
-      <div class="page-head">
-        <button class="back" data-act="back">←</button><span>设置</span>
-        <button class="window-close" data-act="hide">×</button>
+  app.innerHTML = `<div class="view active settings-view">
+    <div class="page-head"><button class="back" data-act="back">←</button><span>设置</span><button class="window-close" data-act="hide">×</button></div>
+    <div class="settings-body">
+      <div class="card tight"><div class="card-title">节点来源与代理核心</div>
+        <div class="row-btn"><span>Clash：${state.clashConnected ? '已连接' : '未连接'}</span><button class="btn small" data-act="refresh-nodes">重新连接并刷新节点</button></div>
+        <div class="field"><label>Clash 连接方式</label><select id="settingsMode"><option value="auto" ${state.connectMode !== 'manual' ? 'selected' : ''}>自动发现</option><option value="manual" ${state.connectMode === 'manual' ? 'selected' : ''}>手动配置</option></select></div>
+        <div id="manualClash" ${state.connectMode === 'manual' ? '' : 'hidden'}><div class="field"><label>控制地址</label><input id="settingsAddr" value="${esc(state.controllerAddr || '')}" placeholder="127.0.0.1:9090"/></div><div class="field"><label>控制密钥</label><input id="settingsSecret" type="password" placeholder="留空保留已有密钥"/></div></div>
+        <details ${state.corePath ? 'open' : ''}><summary>手动设置 Mihomo 核心路径</summary><div class="field"><input id="settingsCore" value="${esc(state.corePath || '')}" placeholder="留空为自动发现"/></div></details>
+        <div class="sheet-note">核心路径变更将在下次启动核心时生效。</div>
       </div>
-
-      <div class="settings-body">
-        <div class="card tight">
-          <label class="switch-row"><span>开机自动启动</span>
-            <input type="checkbox" id="autoStart" ${state.silentStart ? 'checked' : ''}/>
-          </label>
-          <div class="row-btn">
-            <span>Clash 连接方式</span>
-            <button class="btn small" data-act="open-connect">${state.connectMode === 'manual' ? '手动配置' : '自动识别'}</button>
-          </div>
-        </div>
-
-        <div class="card tight">
-          <div class="card-title">维护</div>
-          <div class="row-btn">
-            <div>
-              <div>清理系统残留</div>
-              <div class="sub">${res ? `防火墙规则 ${res.ruleCount} 条 · 开机任务${res.taskFound ? '存在' : '无'}` : '先检查受管进程，再二次确认'}</div>
-            </div>
-            <button class="btn small" data-act="inspect-residual">${res ? '清理' : '检查'}</button>
-          </div>
-        </div>
-
-        ${state.lastError ? `<div class="err-bar">${esc(state.lastError)}</div>` : ''}
-      </div>
-
-      <div class="settings-foot">
-        <div class="kv"><span class="k">版本</span><span class="v">${esc(state.version || '1.0.0')}</span></div>
-        <div class="kv"><span class="k">项目主页</span><span class="v link" data-act="open-github">GitHub</span></div>
-        <div class="kv"><span class="k">配置文件</span><span class="v link" data-act="open-dir">打开目录</span></div>
-      </div>
-    </div>`;
-
-  if (res) {
-    app.insertAdjacentHTML('beforeend', `<div class="sheet-mask"><div class="sheet">
-      <div class="sheet-head"><span>清理系统残留</span><button class="window-close" data-act="cancel-residual">×</button></div>
-      <div class="kv-list">
-        <div class="kv"><span class="k">防火墙规则</span><span class="v">${res.ruleCount} 条</span></div>
-        <div class="kv"><span class="k">开机任务</span><span class="v">${res.taskFound ? 'ProcCage' : '无'}</span></div>
-      </div>
-      <div class="sheet-note">只清理确认属于 ProcCage 的资源（ProcCage-* 防火墙规则与 ProcCage 开机任务）。不会关闭 Clash，不会改系统代理。</div>
-      <div class="sheet-actions">
-        <button class="btn" data-act="cancel-residual">取消</button>
-        <button class="btn danger" data-act="do-clean">确认清理</button>
-      </div>
-    </div></div>`);
-  }
+      <div class="card tight"><div class="card-title">出口检测</div><div class="field"><label>检测服务</label><select id="settingsService">${[['auto','自动选择'],['ipinfo.io','IPinfo'],['1.1.1.1','Cloudflare'],['ifconfig.me','ifconfig.me'],['icanhazip.com','icanhazip.com']].map(([v,n])=>`<option value="${v}" ${(state.egressService || 'auto') === v ? 'selected' : ''}>${n}</option>`).join('')}</select></div><div class="sheet-note">切换节点后自动检测；修改服务在下次检测时生效。</div></div>
+      <div class="card tight"><div class="card-title">诊断与关于</div><div class="row-btn"><span>运行日志</span><button class="btn small" data-act="open-logs">打开日志目录</button></div><div class="row-btn"><span>版本</span><span>${esc(state.version || '1.0.0')}</span></div><div class="row-btn"><span>开源项目</span><button class="link-btn" data-act="open-github">GitHub</button></div><div class="sheet-note">Wails 需要 Windows WebView2 运行时。复用的 Mihomo 遵循 GPLv3 许可。</div></div>
+      ${state.lastError ? `<div class="err-bar">${esc(state.lastError)}</div>` : ''}
+    </div><button class="btn primary" data-act="save-settings">保存设置</button></div>`;
 }
 
 // ---- events ----
@@ -432,6 +378,7 @@ function bindEvents() {
         case 'add':
           view = 'add';
           addDraft = { exePath: '', name: '', scanDir: true, procs: [] };
+          selectedApps = new Set(); appSearch = '';
           discovered = await DiscoveredApps() || [];
           render();
           break;
@@ -441,7 +388,7 @@ function bindEvents() {
           state = await RefreshEgress();
           busy = ''; render();
           break;
-        case 'open-nodes': overlay = 'nodes'; state = await GetNodeGroup(); render(); break;
+        case 'open-nodes': nodeSearch = ''; nodeScroll = null; overlay = 'nodes'; state = await GetNodeGroup(); render(); break;
         case 'open-egress': overlay = 'egress'; render(); break;
         case 'open-connect': overlay = 'connect'; render(); break;
         case 'close-overlay': overlay = ''; render(); break;
@@ -449,6 +396,9 @@ function bindEvents() {
         case 'pick': await doPick(); break;
         case 'confirm-add': await doAdd(); break;
         case 'open-dir': await OpenConfigDir(); break;
+        case 'open-logs': await OpenLogDir(); break;
+        case 'refresh-nodes': state = await GetNodeGroup(); state.lastError = state.nodeError || '节点列表已刷新'; render(); break;
+        case 'save-settings': await doSaveSettings(); break;
         case 'open-github': window.open('https://github.com/yijin840/ProcCage', '_blank'); break;
         case 'inspect-residual': residual = await InspectResiduals(); render(); break;
         case 'cancel-residual': residual = null; render(); break;
@@ -494,6 +444,13 @@ function bindEvents() {
     });
   });
 
+  app.querySelectorAll('[data-toggle]').forEach(el => {
+    el.addEventListener('click', async () => {
+      state = await ToggleApp(el.dataset.toggle, el.dataset.enabled !== 'true');
+      render();
+    });
+  });
+
   app.querySelectorAll('[data-menu]').forEach(el => {
     el.addEventListener('click', ev => {
       ev.stopPropagation();
@@ -507,6 +464,24 @@ function bindEvents() {
       render();
     });
   });
+
+  const ns = document.getElementById('nodeSearch');
+  if (ns) ns.addEventListener('input', () => {
+    nodeSearch = ns.value;
+    document.querySelectorAll('[data-node]').forEach(row => { row.hidden = !row.dataset.node.toLocaleLowerCase().includes(nodeSearch.toLocaleLowerCase()); });
+  });
+
+  const as = document.getElementById('appSearch');
+  if (as) as.addEventListener('input', () => {
+    appSearch = as.value; const pos = as.selectionStart; render();
+    const input = document.getElementById('appSearch'); input.focus(); input.setSelectionRange(pos, pos);
+  });
+  app.querySelectorAll('[data-app-key]').forEach(el => el.addEventListener('change', () => {
+    if (el.checked) selectedApps.add(el.dataset.appKey); else selectedApps.delete(el.dataset.appKey);
+    render();
+  }));
+  const sm = document.getElementById('settingsMode');
+  if (sm) sm.addEventListener('change', () => { document.getElementById('manualClash').hidden = sm.value !== 'manual'; });
 
   app.querySelectorAll('[data-pick]').forEach(el => {
     el.addEventListener('click', async () => {
@@ -534,14 +509,15 @@ function openRowMenu(name, anchor) {
   div.className = 'row-menu';
   div.style.top = `${rect.bottom + 4}px`;
   div.style.right = `${Math.max(10, window.innerWidth - rect.right)}px`;
-  div.innerHTML = '<button data-m="stop">停止</button><button data-m="remove" class="danger">移除</button>';
+  const item = (state.apps || []).find(a => a.name === name);
+  div.innerHTML = `<button data-m="stop">${item?.enabled ? '停用代理' : '启用代理'}</button><button data-m="remove" class="danger">移除</button>`;
   document.body.appendChild(div);
   const close = () => div.remove();
   setTimeout(() => document.addEventListener('click', close, { once: true }), 0);
   div.querySelector('[data-m="stop"]').onclick = async ev => {
     ev.stopPropagation(); close();
     try {
-      state = await StopApp(name);
+      state = await ToggleApp(name, !item?.enabled);
     } catch (e) {
       // The backend refuses when the app did not close (it never force-kills),
       // so the reason has to reach the user instead of the click doing nothing.
@@ -566,32 +542,38 @@ function openRowMenu(name, anchor) {
 }
 
 async function doApplyNode() {
+  if (busy) return;
   busy = 'node'; render();
   try {
     state = await ApplyNode();
+    overlay = ''; nodeScroll = null;
+    toast('已切换节点，正在检测出口');
   } catch (e) {
     state = await GetState();
-    state.lastError = String(e && e.message ? e.message : e);
+    state.nodeError = String(e && e.message ? e.message : e);
   }
-  busy = ''; overlay = ''; render();
+  busy = ''; render();
 }
 
 async function doPick() {
   try {
     const p = await PickExe();
     if (!p) return;
-    addDraft.exePath = p;
-    addDraft.name = p.split(/[\\/]/).pop().replace(/\.exe$/i, '');
-    addDraft.procs = await ScanPreview(p, addDraft.scanDir) || [];
+    const item = {exePath:p, name:p.split(/[\\/]/).pop().replace(/\.exe$/i, '')};
+    if (!discovered.some(d => d.exePath.toLowerCase() === p.toLowerCase())) discovered.push(item);
+    selectedApps.add(appKey(item)); appSearch = '';
     render();
   } catch (e) { state.lastError = String(e); render(); }
 }
 
 async function doAdd() {
-  if (!addDraft.exePath) return;
+  if (!selectedApps.size) return;
   busy = 'add'; render();
-  state = await AddApp(addDraft.name, addDraft.exePath, addDraft.scanDir);
-  busy = ''; view = 'main'; render();
+  for (const item of discovered.filter(d => selectedApps.has(appKey(d)))) {
+    state = await AddApp(item.name, item.exePath, false);
+    if (state.lastError) { busy = ''; render(); return; }
+  }
+  busy = ''; view = 'main'; toast('已添加应用'); render();
 }
 
 // doQuit honours the backend refusal. When managed applications are still
@@ -605,9 +587,6 @@ async function doQuit() {
     state = await GetState();
     state.lastError = reason;
     render();
-    if (window.confirm(`${reason}\n\n仍要强制退出吗？（防火墙规则会保留）`)) {
-      await ForceQuit();
-    }
   }
 }
 
@@ -642,11 +621,26 @@ async function doSaveConnect() {
   if (mode === 'manual') {
     const np = document.getElementById('nodePort');
     const ca = document.getElementById('ctrlAddr');
+    const cs = document.getElementById('ctrlSecret');
     if (np && parseInt(np.value, 10) > 0) patch.node_port = parseInt(np.value, 10);
     if (ca) patch.controller_addr = ca.value.trim();
+    if (cs && cs.value) patch.controller_secret = cs.value;
   }
   state = await SetConfig(patch);
   overlay = ''; render();
+}
+
+async function doSaveSettings() {
+  const patch = {connect_mode:document.getElementById('settingsMode').value,
+    controller_addr:document.getElementById('settingsAddr').value.trim(),
+    core_path:document.getElementById('settingsCore').value.trim(),
+    egress_service:document.getElementById('settingsService').value};
+  const secret = document.getElementById('settingsSecret').value;
+  if (secret) patch.controller_secret = secret;
+  await ClearError(); state = await SetConfig(patch);
+  if (!state.lastError) { state = await GetNodeGroup(); state.lastError = state.nodeError || ''; }
+  if (!state.lastError) { view = 'main'; toast('设置已保存'); }
+  render();
 }
 
 
@@ -663,9 +657,11 @@ async function init() {
   // the current DOM until it is resolved.
   EventsOn('state', s => {
     const activeTag = document.activeElement && document.activeElement.tagName;
+    const unchanged = JSON.stringify(state) === JSON.stringify(s);
     state = s;
+    if (unchanged) return;
     if (activeTag === 'INPUT') return;
-    if (overlay === 'connect' || residual) return;
+    if (overlay || view === 'add' || view === 'settings' || residual) return;
     render();
   });
   EventsOn('navigate', v => { view = v; render(); });
