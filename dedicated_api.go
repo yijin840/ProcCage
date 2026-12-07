@@ -145,15 +145,19 @@ func (a *App) startDedicatedNode(name string, explicitlySelected bool, expectedI
 					a.cfg.SubscriptionID = oldSubscription
 				}
 				a.mu.Unlock()
-				if e == nil {
-					a.dedicatedPort = port
-					a.preferredPort = port
-					a.dedicatedNode = name
-					a.channelStopped = false
-					_, pid := a.dedicated.ProcessState()
-					a.logRuntime("专用核心已启动 pid=%d port=%d", pid, port)
-					return DedicatedStatus{Node: name, Port: port, PortChanged: previousPort != 0 && previousPort != port, ProcessRunning: true, ListenerOwned: true}, nil
+				if e != nil {
+					if stopErr := a.dedicated.Stop(); stopErr != nil {
+						return DedicatedStatus{}, fmt.Errorf("本地配置保存失败（%w），且停止专用核心失败: %v", e, stopErr)
+					}
+					return DedicatedStatus{}, fmt.Errorf("本地配置保存失败: %w", e)
 				}
+				a.dedicatedPort = port
+				a.preferredPort = port
+				a.dedicatedNode = name
+				a.channelStopped = false
+				_, pid := a.dedicated.ProcessState()
+				a.logRuntime("专用核心已启动 pid=%d port=%d", pid, port)
+				return DedicatedStatus{Node: name, Port: port, PortChanged: previousPort != 0 && previousPort != port, ProcessRunning: true, ListenerOwned: true}, nil
 			}
 		}
 		if e == nil {

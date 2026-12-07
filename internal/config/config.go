@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -138,11 +139,19 @@ func (s *Store) Save(cfg *AppConfig) error {
 	if err != nil {
 		return err
 	}
+	dir := filepath.Dir(s.path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("创建配置目录失败: %w", err)
+	}
 	tmp := s.path + ".tmp"
 	if err := os.WriteFile(tmp, b, 0644); err != nil {
-		return err
+		return fmt.Errorf("写入本地配置文件失败: %w", err)
 	}
-	return os.Rename(tmp, s.path)
+	if err := os.Rename(tmp, s.path); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("保存本地配置文件失败: %w", err)
+	}
+	return nil
 }
 
 func defaultConfig() *AppConfig {
