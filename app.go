@@ -29,7 +29,7 @@ import (
 )
 
 // version is the product version reported in the settings page.
-const version = "1.0.0"
+const version = "1.0.1"
 
 // gracefulStopTimeout bounds how long a close request is given. It is generous
 // because a save dialog is a legitimate reason not to exit yet; exceeding it
