@@ -34,7 +34,7 @@ ProcCage 只解决这一个问题：
 
 ## 快速上手
 
-1. 从 [Releases](https://github.com/yijin840/ProcCage/releases) 下载最新压缩包（如 `ProcCage-v1.0.1-windows-amd64.zip`）并解压到任意目录。
+1. 从 [Releases](https://github.com/yijin840/ProcCage/releases) 下载最新压缩包（如 `ProcCage-v1.0.2-windows-amd64.zip`）并解压到任意目录。
 2. 保持本机 Clash 正常运行，双击运行 `ProcCage.exe`。
 3. 点击 **「选择节点」**，从当前订阅的静态节点中选一个专用节点并点击 **「应用节点」**；主界面会自动检测并展示该专用通道的实际出口 IP 与地区（约每 5 分钟后台复查一次，变化时仅提醒，不会自动断网）。
 4. 添加需要走专用通道的应用（任选其一）：

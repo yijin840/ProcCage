@@ -9,18 +9,16 @@ import (
 	"unsafe"
 )
 
-// Running discovers only known applications with identifiable executable paths.
-// It does not attempt to infer that generic interpreters belong to a process tree.
-func Running() []config.App {
+func runningKnown() ([]config.App, map[string]bool) {
+	seen := map[string]bool{}
 	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
-		return nil
+		return nil, seen
 	}
 	defer windows.CloseHandle(snapshot)
 	var entry windows.ProcessEntry32
 	entry.Size = uint32(unsafe.Sizeof(entry))
 	var out []config.App
-	seen := map[string]bool{}
 	for err = windows.Process32First(snapshot, &entry); err == nil; err = windows.Process32Next(snapshot, &entry) {
 		handle, e := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, entry.ProcessID)
 		if e != nil {
@@ -44,6 +42,13 @@ func Running() []config.App {
 			out = append(out, app)
 		}
 	}
+	return out, seen
+}
+
+// Running discovers running desktop applications (plus known installed entries)
+// with identifiable executable paths.
+func Running() []config.App {
+	out, seen := runningKnown()
 	// Antigravity may be installed but not currently running.
 	for _, root := range []string{os.Getenv("LOCALAPPDATA"), os.Getenv("ProgramFiles")} {
 		if root == "" {
@@ -110,7 +115,8 @@ func ResolvePackageEntry(path, family string) string {
 	}
 	// WindowsApps may not permit directory enumeration. An already-running
 	// instance supplies the current entry path without requiring package scans.
-	for _, app := range Running() {
+	known, _ := runningKnown()
+	for _, app := range known {
 		if strings.EqualFold(app.PackageFamily, family) && strings.EqualFold(filepath.Base(app.ExePath), filepath.Base(path)) {
 			return app.ExePath
 		}

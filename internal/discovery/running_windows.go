@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 
@@ -22,18 +23,10 @@ var (
 	procGetWindowTextLenW = user32DLL.NewProc("GetWindowTextLengthW")
 	procGetWindowLongPtrW = user32DLL.NewProc("GetWindowLongPtrW")
 	procGetWindowThreadId = user32DLL.NewProc("GetWindowThreadProcessId")
-)
 
-const (
-	gwlExStyle     = ^uintptr(19) // -20 (GWL_EXSTYLE)
-	wsExToolWindow = 0x00000080
-)
-
-// visibleDesktopPIDs returns the set of process IDs that currently own at least
-// one visible, titled, non-tool top-level window on the user's desktop.
-func visibleDesktopPIDs() map[uint32]bool {
-	pids := map[uint32]bool{}
-	cb := syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
+	enumWinMu   sync.Mutex
+	enumWinPIDs map[uint32]bool
+	enumWinCB   = syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
 		vis, _, _ := procIsWindowVisible.Call(hwnd)
 		if vis == 0 {
 			return 1
@@ -48,12 +41,29 @@ func visibleDesktopPIDs() map[uint32]bool {
 		}
 		var pid uint32
 		procGetWindowThreadId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
-		if pid != 0 {
-			pids[pid] = true
+		if pid != 0 && enumWinPIDs != nil {
+			enumWinPIDs[pid] = true
 		}
 		return 1
 	})
-	procEnumWindows.Call(cb, 0)
+)
+
+const (
+	gwlExStyle     = ^uintptr(19) // -20 (GWL_EXSTYLE)
+	wsExToolWindow = 0x00000080
+)
+
+// visibleDesktopPIDs returns the set of process IDs that currently own at least
+// one visible, titled, non-tool top-level window on the user's desktop.
+// It reuses a single package-level EnumWindows callback so repeated calls never
+// exhaust Go's 2000-slot Windows syscall callback table.
+func visibleDesktopPIDs() map[uint32]bool {
+	enumWinMu.Lock()
+	defer enumWinMu.Unlock()
+	pids := map[uint32]bool{}
+	enumWinPIDs = pids
+	procEnumWindows.Call(enumWinCB, 0)
+	enumWinPIDs = nil
 	return pids
 }
 

@@ -5,6 +5,8 @@ import (
 	"embed"
 	"fmt"
 	"os"
+	"path/filepath"
+	"runtime/debug"
 
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
@@ -17,6 +19,12 @@ var assets embed.FS
 
 func main() {
 	app := NewApp()
+	if logDir := filepath.Join(app.cfgDir, "logs"); os.MkdirAll(logDir, 0o700) == nil {
+		if f, err := os.OpenFile(filepath.Join(logDir, "crash.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+			_ = debug.SetCrashOutput(f, debug.CrashOptions{})
+			_ = f.Close()
+		}
+	}
 	instanceID := "ProcCage-v1-a498a10b"
 	if scope := os.Getenv("PROCCAGE_TEST_INSTANCE"); scope != "" {
 		sum := sha256.Sum256([]byte(scope))
