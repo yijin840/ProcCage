@@ -87,3 +87,40 @@ func TestLegacyConfigDefaultsToAuto(t *testing.T) {
 		t.Fatalf("legacy config must load as auto, got %q", cfg.ConnectMode)
 	}
 }
+
+func TestStoreSaveCreatesMissingDir(t *testing.T) {
+	missingDir := filepath.Join(t.TempDir(), "nested", "data")
+	s := NewStore(missingDir)
+	cfg := defaultConfig()
+	cfg.DedicatedNode = "test-node"
+	if err := s.Save(cfg); err != nil {
+		t.Fatalf("Save should auto-create missing directory, got error: %v", err)
+	}
+	loaded, err := s.Load()
+	if err != nil {
+		t.Fatalf("Load after Save failed: %v", err)
+	}
+	if loaded.DedicatedNode != "test-node" {
+		t.Fatalf("DedicatedNode = %q, want test-node", loaded.DedicatedNode)
+	}
+}
+
+func TestStoreSaveRecreatesDeletedDir(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	s := NewStore(dir)
+	cfg := defaultConfig()
+	if err := s.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	cfg.DedicatedNode = "after-delete"
+	if err := s.Save(cfg); err != nil {
+		t.Fatalf("Save should recreate deleted directory, got error: %v", err)
+	}
+	loaded, err := s.Load()
+	if err != nil || loaded.DedicatedNode != "after-delete" {
+		t.Fatalf("unexpected load result: %+v err=%v", loaded, err)
+	}
+}

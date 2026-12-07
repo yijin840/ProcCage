@@ -505,13 +505,19 @@ async function doApplyNode() {
   busy = 'node'; render();
   try {
     state = await ApplyNode();
+    if (state && state.nodeError) {
+      return;
+    }
     overlay = ''; nodeScroll = null;
     toast('已切换节点，正在检测出口');
   } catch (e) {
-    state = await GetState();
-    state.nodeError = String(e && e.message ? e.message : e);
+    const errText = String(e && e.message ? e.message : e);
+    try { state = await GetState(); } catch (_) {}
+    if (state) state.nodeError = errText;
+  } finally {
+    busy = '';
+    render();
   }
-  busy = ''; render();
 }
 
 async function doPick() {
