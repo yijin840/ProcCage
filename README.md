@@ -78,8 +78,7 @@ ProcCage 只解决这一个问题：
 .\scripts\build-release.ps1 -WinDivertBinDir "C:\WinDivert-2.2.2-A\x64"
 ```
 
-构建产物：
-- 开发运行目录：`build\bin\ProcCage.exe`（及 `build\bin\bin\`）
+构建产物（统一输出至 `build\release\`，不再产生冗余的 `build\bin\bin` 目录）：
 - 干净发布目录与压缩包：`build\release\ProcCage-windows-amd64\` 与 `build\release\ProcCage-windows-amd64.zip`
 
 更多实现细节见 [DESIGN.md](DESIGN.md)，安全边界见 [SECURITY.md](SECURITY.md)，版本变更见 [CHANGELOG.md](CHANGELOG.md)。
