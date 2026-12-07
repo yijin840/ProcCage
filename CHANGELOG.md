@@ -1,5 +1,14 @@
 # 更新日志
 
+## v1.0.2 (2026-12-07)
+
+稳定性修复版本。
+
+### 修复
+- 修复后台每 2 秒轮询触发 `EnumWindows` 重复创建 `syscall.NewCallback`，导致运行约 32 分钟后耗尽 Go Windows 2000 回调槽位上限并静默闪退的严重缺陷。
+- 后台 MSIX 路径解析改为仅查询已知运行中进程，不再无谓枚举桌面窗口。
+- 接入 `debug.SetCrashOutput`（写入 `data\logs\crash.log`），并修复 `notifyFrontend` 的切片浅拷贝并发隐患。
+
 ## v1.0.1 (2026-12-07)
 
 缺陷修复版本。

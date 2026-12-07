@@ -49,3 +49,11 @@ func TestIsExcludedGenericApp(t *testing.T) {
 		}
 	}
 }
+
+func TestVisibleDesktopPIDsReusesCallback(t *testing.T) {
+	// Go's Windows runtime has a fixed 2000-slot syscall callback table.
+	// Exceeding 2000 calls proves visibleDesktopPIDs does not leak callbacks.
+	for i := 0; i < 2100; i++ {
+		_ = visibleDesktopPIDs()
+	}
+}

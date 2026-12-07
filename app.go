@@ -29,7 +29,7 @@ import (
 )
 
 // version is the product version reported in the settings page.
-const version = "1.0.1"
+const version = "1.0.2"
 
 // gracefulStopTimeout bounds how long a close request is given. It is generous
 // because a save dialog is a legitimate reason not to exit yet; exceeding it
@@ -1170,9 +1170,7 @@ func (a *App) notifyFrontend() {
 	if a.ctx == nil {
 		return
 	}
-	a.mu.Lock()
-	st := a.state
-	a.mu.Unlock()
+	st := a.GetState()
 	runtime.EventsEmit(a.ctx, "state", st)
 }
 
