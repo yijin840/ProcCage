@@ -7,24 +7,36 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"time"
 )
 
-const latencyURL = "https://www.gstatic.com/generate_204"
+const (
+	latencyURL       = "http://www.gstatic.com/generate_204"
+	latencyTimeoutMS = "5000"
+	latencyHTTPWait  = 7 * time.Second
+)
 
 // NodeDelay asks the existing controller to test one node. The boolean is
 // false only when no controller could be reached; it permits a local fallback.
 func NodeDelay(cfg LocalConfig, name string) (int, bool, error) {
 	var delay int
 	var resultErr error
-	query := url.Values{"url": {latencyURL}, "timeout": {"2500"}}
+	query := url.Values{"url": {latencyURL}, "timeout": {latencyTimeoutMS}}
 	err := withController(cfg, func(c *client) error {
-		resp, err := c.get("/proxies/" + url.PathEscape(name) + "/delay?" + query.Encode())
+		resp, err := c.getWithTimeout("/proxies/"+url.PathEscape(name)+"/delay?"+query.Encode(), latencyHTTPWait)
 		if err != nil {
 			return err
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			resultErr = errors.New("测速超时或节点不可用")
+			var errBody struct {
+				Message string `json:"message"`
+			}
+			if decErr := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&errBody); decErr == nil && errBody.Message != "" {
+				resultErr = fmt.Errorf("测速失败（%s）", errBody.Message)
+			} else {
+				resultErr = errors.New("测速超时或节点不可用")
+			}
 			return nil
 		}
 		var payload struct {

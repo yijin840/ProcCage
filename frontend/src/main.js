@@ -20,7 +20,11 @@ let discovered = [];
 let nodeSearch = '';
 let nodeScroll = null;
 let nodeDelays = new Map();
-let testingNode = '';
+let testingNodes = new Set();
+let batchTesting = false;
+let batchRunId = 0;
+let batchDone = 0;
+let batchTotal = 0;
 let appSearch = '';
 let selectedApps = new Set();
 let pendingRemove = '';
@@ -197,6 +201,98 @@ function egressLine(e) {
 
 // ---- overlays ----
 
+function delayButtonState(name) {
+  if (testingNodes.has(name)) {
+    return { label: '测速中…', cls: 'testing', disabled: true };
+  }
+  const result = nodeDelays.get(name);
+  if (result === undefined) {
+    return { label: '测速', cls: '', disabled: false };
+  }
+  if (typeof result === 'number') {
+    const cls = result < 200 ? 'fast' : result < 500 ? 'medium' : 'slow';
+    return { label: `${result} ms`, cls, disabled: false };
+  }
+  return { label: '失败 · 重试', cls: 'failed', disabled: false };
+}
+
+function syncDelayButton(name) {
+  if (overlay !== 'nodes') return;
+  const st = delayButtonState(name);
+  document.querySelectorAll('[data-test-node]').forEach(btn => {
+    if (btn.dataset.testNode !== name) return;
+    btn.textContent = st.label;
+    btn.className = `node-delay${st.cls ? ' ' + st.cls : ''}`;
+    btn.disabled = st.disabled;
+  });
+}
+
+function syncBatchButton() {
+  if (overlay !== 'nodes') return;
+  const btn = document.querySelector('[data-act="test-all-nodes"]');
+  if (!btn) return;
+  btn.textContent = batchTesting ? `停止 (${batchDone}/${batchTotal})` : '全部测速';
+  btn.classList.toggle('active', batchTesting);
+}
+
+async function testSingleNode(name, { silentError = false } = {}) {
+  if (!name || testingNodes.has(name)) return;
+  testingNodes.add(name);
+  nodeDelays.delete(name);
+  syncDelayButton(name);
+  try {
+    const ms = await TestNodeDelay(name);
+    nodeDelays.set(name, ms);
+  } catch (e) {
+    nodeDelays.set(name, 'error');
+    if (!silentError && state) {
+      state.nodeError = `${name}：${String(e && e.message ? e.message : e)}`;
+    }
+  } finally {
+    testingNodes.delete(name);
+    syncDelayButton(name);
+  }
+}
+
+async function toggleBatchTest() {
+  if (batchTesting) {
+    batchRunId++;
+    batchTesting = false;
+    syncBatchButton();
+    return;
+  }
+  const members = state?.nodeMembers || [];
+  const q = nodeSearch.toLocaleLowerCase();
+  const targets = members.filter(n => n.toLocaleLowerCase().includes(q));
+  if (!targets.length) return;
+
+  batchTesting = true;
+  const myRun = ++batchRunId;
+  batchDone = 0;
+  batchTotal = targets.length;
+  syncBatchButton();
+
+  let cursor = 0;
+  const concurrency = Math.min(8, targets.length);
+  const worker = async () => {
+    while (myRun === batchRunId && overlay === 'nodes') {
+      const idx = cursor++;
+      if (idx >= targets.length) break;
+      const name = targets[idx];
+      await testSingleNode(name, { silentError: true });
+      if (myRun === batchRunId) {
+        batchDone++;
+        syncBatchButton();
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: concurrency }, worker));
+  if (myRun === batchRunId) {
+    batchTesting = false;
+    syncBatchButton();
+  }
+}
+
 function renderNodeSheet() {
   const members = state.nodeMembers || [];
   const selected = state.activeNode || '';
@@ -209,23 +305,25 @@ function renderNodeSheet() {
     const items = members.map(n => {
       const cur = n === selected;
       const pen = n === pending;
-      const result = nodeDelays.get(n);
-      const label = testingNode === n ? '测速中…' : result === undefined ? '测速' : typeof result === 'number' ? `${result} ms` : '失败 · 重试';
+      const st = delayButtonState(n);
       return `<div class="node-entry" data-filter-node="${esc(n)}" ${n.toLocaleLowerCase().includes(nodeSearch.toLocaleLowerCase()) ? '' : 'hidden'}><button class="node-row ${cur ? 'current' : ''} ${pen ? 'pending' : ''}" data-node="${esc(n)}">
         <span class="node-mark"></span>
         <span class="node-name">${esc(n)}</span>
         ${cur ? '<span class="node-badge">当前</span>' : (pen ? '<span class="node-badge pending">待应用</span>' : '')}
-      </button><button class="node-delay ${result === 'error' ? 'failed' : ''}" data-test-node="${esc(n)}" ${testingNode ? 'disabled' : ''} title="测试该节点到检测服务的延迟">${esc(label)}</button></div>`;
+      </button><button class="node-delay ${st.cls}" data-test-node="${esc(n)}" ${st.disabled ? 'disabled' : ''} title="测试该节点延迟（支持并发）">${esc(st.label)}</button></div>`;
     }).join('');
-    body = `<div class="node-scroll">${items}</div><div class="sheet-note">手动测速显示连接延迟，结果仅供参考。</div>
+    body = `<div class="node-scroll">${items}</div><div class="sheet-note">支持并发单个测速与全部测速，结果仅供参考。</div>
       ${state.nodeError ? `<div class="warn-line bad">${esc(state.nodeError)}</div>` : ''}
       <div class="sheet-actions">
         <button class="btn" data-act="close-overlay">取消</button>
         <button class="btn primary" data-act="apply-node" ${pending && (pending !== selected || !state.channelReady) && busy !== 'node' ? '' : 'disabled'}>${busy === 'node' ? '正在切换…' : '应用节点'}</button>
       </div>`;
   }
+  const batchBtn = members.length
+    ? `<button class="link-btn batch-test-btn ${batchTesting ? 'active' : ''}" data-act="test-all-nodes">${batchTesting ? `停止 (${batchDone}/${batchTotal})` : '全部测速'}</button>`
+    : '';
   app.insertAdjacentHTML('beforeend', `<div class="sheet-mask"><div class="sheet">
-    <div class="sheet-head"><span>节点选择</span><button class="window-close" data-act="close-overlay">×</button></div>
+    <div class="sheet-head"><span>节点选择</span><div class="sheet-head-actions">${batchBtn}<button class="window-close" data-act="close-overlay">×</button></div></div>
     <input id="nodeSearch" class="search-input" placeholder="搜索节点" value="${esc(nodeSearch)}"/>
     ${body}
   </div></div>`);
@@ -380,9 +478,10 @@ function bindEvents() {
           }
           busy = ''; render(); break;
         case 'open-nodes': nodeSearch = ''; nodeScroll = null; overlay = 'nodes'; state = await GetNodeGroup(); render(); break;
+        case 'test-all-nodes': toggleBatchTest(); break;
         case 'open-egress': overlay = 'egress'; render(); break;
         case 'open-connect': overlay = 'connect'; render(); break;
-        case 'close-overlay': overlay = ''; pendingRemove = ''; render(); break;
+        case 'close-overlay': batchRunId++; batchTesting = false; overlay = ''; pendingRemove = ''; render(); break;
         case 'confirm-remove': await doConfirmRemove(); break;
         case 'apply-node': await doApplyNode(); break;
         case 'pick': await doPick(); break;
@@ -438,14 +537,8 @@ function bindEvents() {
   });
 
   app.querySelectorAll('[data-test-node]').forEach(el => {
-    el.addEventListener('click', async () => {
-      if (testingNode) return;
-      const name = el.dataset.testNode;
-      testingNode = name; nodeDelays.delete(name); render();
-      try { nodeDelays.set(name, await TestNodeDelay(name)); }
-      catch (e) { nodeDelays.set(name, 'error'); state.nodeError = `${name}：${String(e && e.message ? e.message : e)}`; }
-      testingNode = '';
-      if (overlay === 'nodes') render();
+    el.addEventListener('click', () => {
+      testSingleNode(el.dataset.testNode);
     });
   });
 
@@ -508,6 +601,7 @@ async function doApplyNode() {
     if (state && state.nodeError) {
       return;
     }
+    batchRunId++; batchTesting = false;
     overlay = ''; nodeScroll = null;
     toast('已切换节点，正在检测出口');
   } catch (e) {

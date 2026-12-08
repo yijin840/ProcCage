@@ -618,6 +618,7 @@ func (a *App) shutdown() error {
 	if a.proxyMgr != nil {
 		proxyErr = a.proxyMgr.Close()
 	}
+	a.latency.Stop()
 	a.dedicatedMu.Lock()
 	coreErr := a.dedicated.Stop()
 	a.dedicatedPort, a.dedicatedNode = 0, ""
