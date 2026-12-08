@@ -73,6 +73,29 @@ func (d *DedicatedCore) Start(core string, source []byte, node string, port int,
 	if err != nil {
 		return err
 	}
+	return d.startConfigLocked(core, config)
+}
+
+// StartConfig launches the core with a pre-built configuration in a private
+// temporary directory protected by a kill-on-close Job Object.
+func (d *DedicatedCore) StartConfig(core string, config []byte) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.cmd != nil {
+		return errors.New("专用核心已经运行")
+	}
+	core, err := filepath.Abs(core)
+	if err != nil {
+		return errors.New("专用核心路径无效")
+	}
+	info, err := os.Stat(core)
+	if err != nil || !info.Mode().IsRegular() {
+		return errors.New("专用核心不可用")
+	}
+	return d.startConfigLocked(core, config)
+}
+
+func (d *DedicatedCore) startConfigLocked(core string, config []byte) error {
 	dir, err := privateRuntimeDir()
 	if err != nil {
 		return fmt.Errorf("无法创建私有运行目录: %w", err)

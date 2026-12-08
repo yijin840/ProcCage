@@ -29,7 +29,7 @@ import (
 )
 
 // version is the product version reported in the settings page.
-const version = "1.0.2"
+const version = "1.0.3"
 
 // gracefulStopTimeout bounds how long a close request is given. It is generous
 // because a save dialog is a legitimate reason not to exit yet; exceeding it
@@ -175,6 +175,7 @@ type App struct {
 	proxyMu        sync.Mutex
 	proxyMgr       transparentController
 	dedicated      mihomo.DedicatedCore
+	latency        latencyCorePool
 	dedicatedPort  int
 	preferredPort  int
 	channelStopped bool

@@ -101,3 +101,67 @@ func StandaloneConfigForInterface(source []byte, chosen string, port int, iface 
 	}
 	return b, nil
 }
+
+// LatencyConfig builds a lightweight multi-node configuration for concurrent
+// delay testing via Mihomo's native controller API. It keeps TUN disabled and
+// binds only a loopback controller protected by secret.
+func LatencyConfig(source []byte, controllerAddr, secret, iface string) ([]byte, error) {
+	if strings.TrimSpace(controllerAddr) == "" {
+		return nil, errors.New("测速控制地址无效")
+	}
+	var cfg struct {
+		Proxies []map[string]any `yaml:"proxies"`
+	}
+	if err := yaml.Unmarshal(source, &cfg); err != nil {
+		return nil, errors.New("无法解析节点来源")
+	}
+	counts := map[string]int{}
+	for _, p := range cfg.Proxies {
+		name, _ := p["name"].(string)
+		if name != "" {
+			counts[name]++
+		}
+	}
+	proxies := make([]any, 0, len(cfg.Proxies))
+	for _, p := range cfg.Proxies {
+		name, _ := p["name"].(string)
+		typ, _ := p["type"].(string)
+		if name == "" || counts[name] != 1 || !usable(typ) {
+			continue
+		}
+		if via, ok := p["dialer-proxy"]; ok && strings.TrimSpace(fmt.Sprint(via)) != "" {
+			continue
+		}
+		if iface != "" {
+			p["interface-name"] = iface
+		}
+		proxies = append(proxies, p)
+	}
+	if len(proxies) == 0 {
+		return nil, errors.New("没有可供测速的节点")
+	}
+	out := map[string]any{
+		"external-controller": controllerAddr,
+		"secret":              secret,
+		"allow-lan":           false,
+		"mode":                "rule",
+		"log-level":           "warning",
+		"ipv6":                true,
+		"tun":                 map[string]any{"enable": false},
+		"dns": map[string]any{
+			"enable":                  true,
+			"ipv6":                    true,
+			"enhanced-mode":           "normal",
+			"default-nameserver":      []string{"223.5.5.5", "119.29.29.29"},
+			"proxy-server-nameserver": []string{"223.5.5.5", "119.29.29.29"},
+			"nameserver":              []string{"223.5.5.5", "119.29.29.29", "8.8.8.8"},
+		},
+		"proxies": proxies,
+		"rules":   []string{"MATCH,DIRECT"},
+	}
+	b, err := yaml.Marshal(out)
+	if err != nil {
+		return nil, errors.New("无法生成测速配置")
+	}
+	return b, nil
+}

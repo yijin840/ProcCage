@@ -1,34 +1,161 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"net"
-	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"time"
 
 	"ProcCage/internal/mihomo"
-	"golang.org/x/net/proxy"
 )
 
-// TestNodeDelay measures the manually selected node; it never switches the
-// dedicated channel or the user's Clash policy.
-func (a *App) TestNodeDelay(name string) (int, error) {
-	nodes, err := a.AvailableDedicatedNodes()
-	if err != nil {
-		return 0, err
+const latencyCoreIdleTTL = 60 * time.Second
+
+// latencyCorePool manages a single reusable multi-node Mihomo instance used
+// only for concurrent node delay testing when the user's own Clash controller
+// is inaccessible (e.g., Clash Verge running in Windows Service Mode).
+type latencyCorePool struct {
+	mu          sync.Mutex
+	core        mihomo.DedicatedCore
+	ctrlAddr    string
+	secret      string
+	sourcePath  string
+	sourceMtime time.Time
+	sourceSize  int64
+	idleTimer   *time.Timer
+}
+
+func (p *latencyCorePool) Stop() {
+	p.mu.Lock()
+	if p.idleTimer != nil {
+		p.idleTimer.Stop()
+		p.idleTimer = nil
 	}
-	found := false
-	for _, n := range nodes {
-		if n.Name == name && !isAnnouncement(name) {
-			found = true
+	p.ctrlAddr = ""
+	p.secret = ""
+	p.sourcePath = ""
+	p.sourceMtime = time.Time{}
+	p.sourceSize = 0
+	p.mu.Unlock()
+	_ = p.core.Stop()
+}
+
+func (p *latencyCorePool) resetIdleTimerLocked() {
+	if p.idleTimer != nil {
+		p.idleTimer.Stop()
+	}
+	p.idleTimer = time.AfterFunc(latencyCoreIdleTTL, func() {
+		p.Stop()
+	})
+}
+
+func (p *latencyCorePool) ensure(corePath, sourcePath string) (mihomo.LocalConfig, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	info, err := os.Stat(sourcePath)
+	if err != nil {
+		return mihomo.LocalConfig{}, fmt.Errorf("无法读取节点来源")
+	}
+
+	running, _ := p.core.ProcessState()
+	if running && p.ctrlAddr != "" &&
+		p.sourcePath == sourcePath &&
+		p.sourceMtime.Equal(info.ModTime()) &&
+		p.sourceSize == info.Size() {
+		p.resetIdleTimerLocked()
+		return mihomo.LocalConfig{
+			Manual:     true,
+			Controller: p.ctrlAddr,
+			Secret:     p.secret,
+		}, nil
+	}
+
+	// Restart cleanly if stale or stopped.
+	if running {
+		_ = p.core.Stop()
+	}
+	p.ctrlAddr = ""
+	p.secret = ""
+
+	source, err := os.ReadFile(sourcePath)
+	if err != nil {
+		return mihomo.LocalConfig{}, fmt.Errorf("无法读取节点来源")
+	}
+
+	iface := ""
+	if ifaces, e := mihomo.PhysicalDefaultInterfaces(); e == nil && len(ifaces) > 0 {
+		iface = ifaces[0]
+	}
+
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return mihomo.LocalConfig{}, fmt.Errorf("无法分配测速控制端口")
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	listener.Close()
+
+	var secretBytes [16]byte
+	if _, err := rand.Read(secretBytes[:]); err != nil {
+		return mihomo.LocalConfig{}, fmt.Errorf("无法生成测速密钥")
+	}
+	secret := hex.EncodeToString(secretBytes[:])
+	ctrlAddr := fmt.Sprintf("127.0.0.1:%d", port)
+
+	cfgBytes, err := mihomo.LatencyConfig(source, ctrlAddr, secret, iface)
+	if err != nil {
+		return mihomo.LocalConfig{}, err
+	}
+	if err := p.core.StartConfig(corePath, cfgBytes); err != nil {
+		return mihomo.LocalConfig{}, err
+	}
+
+	owned := false
+	for i := 0; i < 40; i++ {
+		owned, err = p.core.OwnsListener(uint16(port))
+		if err != nil || owned {
 			break
 		}
+		alive, _ := p.core.ProcessState()
+		if !alive {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
-	if !found {
-		return 0, fmt.Errorf("节点不存在，请刷新列表")
+	if !owned {
+		_ = p.core.Stop()
+		return mihomo.LocalConfig{}, fmt.Errorf("测速服务未就绪")
 	}
+
+	p.ctrlAddr = ctrlAddr
+	p.secret = secret
+	p.sourcePath = sourcePath
+	p.sourceMtime = info.ModTime()
+	p.sourceSize = info.Size()
+	p.resetIdleTimerLocked()
+
+	return mihomo.LocalConfig{
+		Manual:     true,
+		Controller: ctrlAddr,
+		Secret:     secret,
+	}, nil
+}
+
+// TestNodeDelay measures a single node's latency without switching the
+// dedicated channel or the user's Clash policy. It is safe for concurrent calls.
+func (a *App) TestNodeDelay(name string) (int, error) {
+	if strings.TrimSpace(name) == "" || isAnnouncement(name) {
+		return 0, fmt.Errorf("节点不可测速")
+	}
+	if a.closing.Load() {
+		return 0, fmt.Errorf("程序正在退出")
+	}
+
 	cfg, err := a.vergeConfig()
 	if err != nil {
 		return 0, err
@@ -37,8 +164,8 @@ func (a *App) TestNodeDelay(name string) (int, error) {
 		return ms, e
 	}
 
-	// A service-owned controller can be inaccessible to an ordinary user. Use
-	// the same isolated single-node core as the product for this one test.
+	// Service-owned Clash controllers are often inaccessible to standard users.
+	// Reuse one lightweight multi-node Mihomo instance for concurrent testing.
 	a.mu.Lock()
 	core := a.cfg.CorePath
 	a.mu.Unlock()
@@ -52,73 +179,16 @@ func (a *App) TestNodeDelay(name string) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("无法读取节点来源")
 	}
-	source, err := os.ReadFile(filepath.Join(base, "io.github.clash-verge-rev.clash-verge-rev", "clash-verge.yaml"))
-	if err != nil {
-		return 0, fmt.Errorf("无法读取节点来源")
-	}
-	ifaces, err := mihomo.PhysicalDefaultInterfaces()
+	sourcePath := filepath.Join(base, "io.github.clash-verge-rev.clash-verge-rev", "clash-verge.yaml")
+
+	poolCfg, err := a.latency.ensure(core, sourcePath)
 	if err != nil {
 		return 0, err
 	}
-	var lastErr error
-	for _, iface := range ifaces {
-		listener, e := net.Listen("tcp4", "127.0.0.1:0")
-		if e != nil {
-			return 0, e
-		}
-		port := listener.Addr().(*net.TCPAddr).Port
-		listener.Close()
-		var coreProcess mihomo.DedicatedCore
-		if e = coreProcess.Start(core, source, name, port, iface); e != nil {
-			return 0, e
-		}
-		owned := false
-		for i := 0; i < 40; i++ {
-			owned, e = coreProcess.OwnsListener(uint16(port))
-			if e != nil || owned {
-				break
-			}
-			running, _ := coreProcess.ProcessState()
-			if !running {
-				break
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
-		if !owned {
-			_ = coreProcess.Stop()
-			lastErr = fmt.Errorf("测速服务未就绪")
-			continue
-		}
-		dialer, e := proxy.SOCKS5("tcp", fmt.Sprintf("127.0.0.1:%d", port), nil, proxy.Direct)
-		if e != nil {
-			_ = coreProcess.Stop()
-			return 0, fmt.Errorf("无法创建测速连接")
-		}
-		transport := &http.Transport{Dial: dialer.Dial, Proxy: nil}
-		client := &http.Client{Transport: transport, Timeout: 6 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return fmt.Errorf("测速服务重定向") }}
-		start := time.Now()
-		resp, e := client.Get("https://www.gstatic.com/generate_204")
-		elapsed := int(time.Since(start).Milliseconds())
-		if resp != nil {
-			resp.Body.Close()
-			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-				e = fmt.Errorf("测速服务不可用")
-			}
-		}
-		transport.CloseIdleConnections()
-		if stopErr := coreProcess.Stop(); stopErr != nil {
-			return 0, fmt.Errorf("测速进程清理失败")
-		}
-		if e == nil {
-			if elapsed < 1 {
-				elapsed = 1
-			}
-			return elapsed, nil
-		}
-		lastErr = fmt.Errorf("测速超时或节点不可用")
+	ms, reached, err := mihomo.NodeDelay(poolCfg, name)
+	if !reached {
+		a.latency.Stop()
+		return 0, fmt.Errorf("测速服务连接中断")
 	}
-	if lastErr == nil {
-		lastErr = fmt.Errorf("没有可用网络接口")
-	}
-	return 0, lastErr
+	return ms, err
 }
