@@ -309,6 +309,18 @@ func (c *Core) GetFlows() []FlowItem {
 	return out
 }
 
+// CheckDriverIdle must run after Stop and before unloading the native library.
+func (c *Core) CheckDriverIdle() error {
+	probe, err := c.dll.FindProc("ProxyBridge_CheckDriverIdle")
+	if err != nil {
+		return err
+	}
+	if code, _, _ := probe.Call(); code != 0 {
+		return syscall.Errno(code)
+	}
+	return nil
+}
+
 func (c *Core) Close() {
 	if c == nil || c.dll == nil {
 		return
