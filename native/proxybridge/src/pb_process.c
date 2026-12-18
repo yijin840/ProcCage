@@ -1,5 +1,6 @@
 #include "pb_internal.h"
 #include <tlhelp32.h>
+#include <winternl.h>
 
 // Process resolution: src-port -> PID lookups and the PID cache.
 
@@ -408,3 +409,41 @@ void cleanup_stale_pid_cache(void)
     ReleaseSRWLockExclusive(&lock);
 }
 
+
+// Walk only WebView2 runtime processes. Stop at the first actual host,
+// never at its launcher. A newer "parent" means the PID was recycled.
+BOOL webview_host_path(DWORD pid, const char *image, char *host, DWORD size)
+{
+    if (_stricmp(extract_filename(image), "msedgewebview2.exe") != 0)
+        return FALSE;
+
+    typedef NTSTATUS (NTAPI *QueryInfo)(HANDLE, PROCESSINFOCLASS, PVOID, ULONG, PULONG);
+    QueryInfo query = (QueryInfo)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess");
+    if (!query) return FALSE;
+
+    FILETIME child = {0};
+    for (int depth = 0; depth < 8 && pid > 4; ++depth)
+    {
+        HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!proc) return FALSE;
+        FILETIME created, exited, kernel, user;
+        WCHAR path[MAX_PROCESS_NAME];
+        DWORD len = MAX_PROCESS_NAME;
+        BOOL valid = GetProcessTimes(proc, &created, &exited, &kernel, &user) &&
+                     (!depth || CompareFileTime(&created, &child) <= 0) &&
+                     QueryFullProcessImageNameW(proc, 0, path, &len) &&
+                     WideCharToMultiByte(CP_UTF8, 0, path, -1, host, size, NULL, NULL);
+        if (!valid || _stricmp(extract_filename(host), "msedgewebview2.exe") != 0)
+        {
+            CloseHandle(proc);
+            return valid && depth > 0;
+        }
+        PROCESS_BASIC_INFORMATION info = {0};
+        NTSTATUS status = query(proc, ProcessBasicInformation, &info, sizeof(info), NULL);
+        CloseHandle(proc);
+        if (status < 0) return FALSE;
+        pid = (DWORD)info.InheritedFromUniqueProcessId;
+        child = created;
+    }
+    return FALSE;
+}

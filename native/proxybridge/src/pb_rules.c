@@ -61,6 +61,9 @@ RuleAction check_process_rule_v6(const UINT8 src_ip6[16], UINT16 src_port, const
 
     UINT32 proxy_config_id = 0;
     RuleAction action = match_rule_v6(process_name, dest_ip6, dest_port, is_udp, &proxy_config_id);
+    char host[MAX_PROCESS_NAME];
+    if (!g_tl_rule_id && webview_host_path(pid, process_name, host, sizeof(host)))
+        action = match_rule_v6(host, dest_ip6, dest_port, is_udp, &proxy_config_id);
 
     RuleAction usable = usable_action(action, proxy_config_id, is_udp);
     if (usable != action) return usable;
@@ -824,6 +827,9 @@ RuleAction check_process_rule(UINT32 src_ip, UINT16 src_port, UINT32 dest_ip, UI
     // Use unified rule matching function
     UINT32 proxy_config_id = 0;
     RuleAction action = match_rule(process_name, dest_ip, dest_port, is_udp, &proxy_config_id);
+    char host[MAX_PROCESS_NAME];
+    if (!g_tl_rule_id && webview_host_path(pid, process_name, host, sizeof(host)))
+        action = match_rule(host, dest_ip, dest_port, is_udp, &proxy_config_id);
 
     RuleAction usable = usable_action(action, proxy_config_id, is_udp);
     if (usable != action) return usable;
