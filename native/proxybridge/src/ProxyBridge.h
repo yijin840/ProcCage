@@ -93,6 +93,7 @@ PROXYBRIDGE_API void ProxyBridge_SetConnectionCallback(ConnectionCallback callba
 PROXYBRIDGE_API void ProxyBridge_SetTrafficLoggingEnabled(BOOL enable);
 PROXYBRIDGE_API void ProxyBridge_ClearConnectionLogs(void);  // Clear connection history from memory
 PROXYBRIDGE_API BOOL ProxyBridge_Start(void);
+PROXYBRIDGE_API DWORD ProxyBridge_CheckDriverIdle(void);
 PROXYBRIDGE_API BOOL ProxyBridge_Stop(void);
 // ProcCage minimal extensions:
 // - SetLocalProxyRedirect: transparently forward managed apps' connections to

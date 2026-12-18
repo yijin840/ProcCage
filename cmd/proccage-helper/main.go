@@ -23,6 +23,7 @@ type helperState struct {
 	mu           sync.Mutex
 	core         *transparent.Core
 	started      bool
+	driverUsed   bool
 	proxyID      uint32
 	ruleIDs      []uint32
 	tcpRelayPort uint16
@@ -49,9 +50,16 @@ func (h *helperState) stopCore() {
 		h.started = false
 	}
 	h.clearRulesLocked()
+	if h.driverUsed {
+		if err := releaseDriver(h.core.CheckDriverIdle); err != nil {
+			h.logf("WinDivert unload skipped or failed: %v", err)
+		} else {
+			h.logf("WinDivert service stopped or absent")
+		}
+	}
 	h.core.Close()
 	h.core = nil
-	h.logf("core stopped and WinDivert handle closed")
+	h.logf("core closed")
 }
 
 func (h *helperState) clearRulesLocked() {
@@ -171,6 +179,7 @@ func (h *helperState) apply(raw transparent.ApplySpec) transparent.Response {
 		h.tcpRelayPort = tcpPort
 		h.udpRelayPort = udpPort
 		h.core.SetRelayPorts(tcpPort, udpPort)
+		h.driverUsed = true
 		if err := h.core.Start(); err != nil {
 			return transparent.Response{OK: false, Error: err.Error()}
 		}

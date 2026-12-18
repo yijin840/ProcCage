@@ -1337,6 +1337,8 @@ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
         if (packet_thread[i] == NULL)
         {
             running = FALSE;
+            sockmap_stop();
+            WinDivertShutdown(windivert_handle, WINDIVERT_SHUTDOWN_BOTH);
             for (int j = 0; j < i; j++)
             {
                 if (packet_thread[j] != NULL)
@@ -1382,6 +1384,31 @@ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
         log_message("No rules configured - all traffic will be direct");
 
     return TRUE;
+}
+
+// Take a finite REFLECT snapshot like windivertctl list. Never load a driver
+// during teardown. Any record (or probe failure) vetoes service shutdown.
+PROXYBRIDGE_API DWORD ProxyBridge_CheckDriverIdle(void)
+{
+    HANDLE h = WinDivertOpen("true", WINDIVERT_LAYER_REFLECT, 0,
+        WINDIVERT_FLAG_SNIFF | WINDIVERT_FLAG_RECV_ONLY | WINDIVERT_FLAG_NO_INSTALL);
+    if (h == INVALID_HANDLE_VALUE) return GetLastError();
+    DWORD result = ERROR_BUSY;
+    if (!WinDivertShutdown(h, WINDIVERT_SHUTDOWN_BOTH))
+        result = GetLastError();
+    else
+    {
+        char packet[WINDIVERT_MTU_MAX];
+        WINDIVERT_ADDRESS addr;
+        UINT len;
+        if (!WinDivertRecv(h, packet, sizeof(packet), &len, &addr))
+        {
+            result = GetLastError();
+            if (result == ERROR_NO_DATA) result = ERROR_SUCCESS;
+        }
+    }
+    if (!WinDivertClose(h)) return GetLastError();
+    return result;
 }
 
 PROXYBRIDGE_API BOOL ProxyBridge_Stop(void)

@@ -27,14 +27,14 @@ ProcCage 只解决这一个问题：
   - **Microsoft Edge WebView2 Runtime**（Windows 11 默认自带）。
 - **权限说明**：
   - `ProcCage.exe` 主界面始终以普通用户权限运行，不注册常驻服务。
-  - 在首次连接通道并接管应用流量时，会按需弹出**一次管理员授权（UAC）**，用于启动随包附带的辅助进程 `bin\ProcCageHelper.exe` 并按需加载微软签名的 `WinDivert64.sys` 驱动；完全退出后自动停止并释放。
+  - 在首次连接通道并接管应用流量时，会按需弹出**一次管理员授权（UAC）**，用于启动随包附带的辅助进程 `bin\ProcCageHelper.exe` 并按需加载微软签名的 `WinDivert64.sys` 驱动；完全退出时关闭拦截句柄，并尝试停止本目录中空闲的临时驱动。
   - 因涉及内核态数据包转发驱动（WinDivert），部分安全软件可能会产生拦截或误报，请根据自身环境决定是否放行（本项目不承诺零误报）。
 
 ---
 
 ## 快速上手
 
-1. 从 [Releases](https://github.com/yijin840/ProcCage/releases) 下载最新压缩包（如 `ProcCage-v1.0.4-windows-amd64.zip`）并解压到任意目录。
+1. 从 [Releases](https://github.com/yijin840/ProcCage/releases) 下载最新压缩包（如 `ProcCage-v1.0.5-windows-amd64.zip`）并解压到任意目录。
 2. 保持本机 Clash 正常运行，双击运行 `ProcCage.exe`。
 3. 点击 **「选择节点」**，从当前订阅的静态节点中选一个专用节点并点击 **「应用节点」**；主界面会自动检测并展示该专用通道的实际出口 IP 与地区（约每 5 分钟后台复查一次，变化时仅提醒，不会自动断网）。
 4. 添加需要走专用通道的应用（任选其一）：
@@ -51,9 +51,9 @@ ProcCage 只解决这一个问题：
 
 ## 退出与卸载
 
-- **正常退出、崩溃或强杀**：`ProcCageHelper.exe` 同时监听控制管道断开与父进程句柄退出，任一触发都会立即停止拦截、关闭 WinDivert 句柄并退出；独立 Mihomo 子进程通过 Windows Job Object 自动回收。
+- **正常退出、主程序崩溃或主程序被强杀**：`ProcCageHelper.exe` 同时监听控制管道断开与父进程句柄退出，任一触发都会立即停止拦截、关闭 WinDivert 句柄并退出；独立 Mihomo 子进程通过 Windows Job Object 自动回收。
 - **不留系统副作用**：不修改日常 Clash 配置，不写入持久化防火墙规则，本地中继仅监听 `127.0.0.1` / `[::1]`，不会诱导 Windows 自动创建入站防火墙放行规则。
-- **直接卸载**：从托盘完全退出 ProcCage 后，直接删除整个文件夹即可。
+- **直接卸载**：从托盘退出后，助手会核对 WinDivert 服务路径和启动类型，再检查驱动是否空闲。其他程序仍在使用、路径不匹配或检查失败时会跳过停止，并记录到 `data/logs/transparent-helper.log`。强制结束助手也可能留下驱动占用。若文件仍被占用，请在重启 Windows 后、重新启动相关程序前删除目录。
 
 ---
 
