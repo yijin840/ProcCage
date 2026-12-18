@@ -75,6 +75,7 @@ try {
     Copy-Item -Force (Join-Path $repoRoot 'LICENSE') (Join-Path $relDir 'LICENSE')
 
     $gitRev = (git rev-parse --short HEAD 2>$null)
+    Copy-Item -Force (Join-Path $repoRoot 'CHANGELOG.md') $relDir
     $verLabel = if ($Version) { "$Version ($gitRev)" } elseif ($gitRev) { $gitRev } else { "dev" }
     "ProcCage $verLabel ($(Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))" | Set-Content -Encoding utf8 (Join-Path $relDir 'VERSION.txt')
 
