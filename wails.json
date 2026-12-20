@@ -1,7 +1,7 @@
 {
   "$schema": "https://wails.io/schemas/config.v2.json",
   "name": "ProcCage",
-  "info": { "productName": "ProcCage", "productVersion": "1.0.5" },
+  "info": { "productName": "ProcCage", "productVersion": "1.0.6" },
   "outputfilename": "ProcCage",
   "frontend:install": "npm ci",
   "frontend:build": "npm run build",

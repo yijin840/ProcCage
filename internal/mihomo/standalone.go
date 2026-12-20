@@ -13,30 +13,38 @@ import (
 // local source. Duplicate names are excluded because they cannot be selected
 // safely without a stable identity.
 func StaticNodes(source []byte) ([]Node, error) {
-	var cfg struct {
-		Proxies []struct {
-			Name string `yaml:"name"`
-			Type string `yaml:"type"`
-		} `yaml:"proxies"`
-	}
+	var cfg nodeSource
 	if err := yaml.Unmarshal(source, &cfg); err != nil {
 		return nil, errors.New("无法解析节点来源")
 	}
-	counts := map[string]int{}
-	for _, p := range cfg.Proxies {
-		counts[p.Name]++
+	routes, err := cfg.pool()
+	if err != nil {
+		return nil, err
 	}
 	var nodes []Node
+	if routes != nil {
+		for _, r := range routes {
+			nodes = append(nodes, Node{Name: r.Name, Type: "Fallback"})
+		}
+		return nodes, nil
+	}
+	counts := map[string]int{}
 	for _, p := range cfg.Proxies {
-		if p.Name != "" && counts[p.Name] == 1 && usable(p.Type) {
-			nodes = append(nodes, Node{Name: p.Name, Type: p.Type})
+		name, _ := p["name"].(string)
+		counts[name]++
+	}
+	for _, p := range cfg.Proxies {
+		name, _ := p["name"].(string)
+		typ, _ := p["type"].(string)
+		if name != "" && counts[name] == 1 && usable(typ) {
+			nodes = append(nodes, Node{Name: name, Type: typ})
 		}
 	}
 	sort.Slice(nodes, func(i, j int) bool { return nodes[i].Name < nodes[j].Name })
 	return nodes, nil
 }
 
-// StandaloneConfig copies exactly one static outbound from an authorized local
+// StandaloneConfig copies one static outbound or validated pool route from an authorized local
 // configuration. The result contains credentials and must be handled as a secret.
 // It deliberately does not copy providers, rules, selectors, controllers or TUN.
 func StandaloneConfig(source []byte, chosen string, port int) ([]byte, error) {
@@ -53,37 +61,52 @@ func StandaloneConfigForInterface(source []byte, chosen string, port int, iface 
 	case "DIRECT", "REJECT", "REJECT-DROP", "PASS", "GLOBAL", "COMPATIBLE":
 		return nil, errors.New("节点名称与内置策略冲突")
 	}
-	var cfg struct {
-		Proxies []map[string]any `yaml:"proxies"`
-	}
+	var cfg nodeSource
 	if err := yaml.Unmarshal(source, &cfg); err != nil {
 		return nil, errors.New("无法解析节点来源")
 	}
-	var selected map[string]any
+	routes, err := cfg.pool()
+	if err != nil {
+		return nil, err
+	}
+	var group *poolGroup
+	required := []string{chosen}
+	if routes != nil {
+		for i := range routes {
+			if routes[i].Name == chosen {
+				group = &routes[i]
+				required = group.Proxies
+				break
+			}
+		}
+		if group == nil {
+			return nil, errors.New("请重新选择线路组")
+		}
+	}
+	wanted := map[string]bool{}
+	for _, name := range required {
+		wanted[name] = true
+	}
+	var selected []map[string]any
 	for _, p := range cfg.Proxies {
 		name, _ := p["name"].(string)
-		if name != chosen {
+		if !wanted[name] {
 			continue
 		}
-		if selected != nil {
-			return nil, errors.New("节点名称不唯一")
+		typ, _ := p["type"].(string)
+		if !usable(typ) {
+			return nil, errors.New("指定节点协议不受支持")
 		}
-		selected = p
+		if via, ok := p["dialer-proxy"]; ok && strings.TrimSpace(fmt.Sprint(via)) != "" {
+			return nil, errors.New("节点依赖其他代理，无法建立独立出口")
+		}
+		if iface != "" {
+			p["interface-name"] = iface
+		}
+		selected = append(selected, p)
 	}
-	if selected == nil {
-		return nil, errors.New("指定节点不在此静态配置中")
-	}
-	typ, _ := selected["type"].(string)
-	if !usable(typ) {
-		return nil, errors.New("指定节点协议不受支持")
-	}
-	// Referencing another outbound would silently introduce dependencies and
-	// potentially route through an unauthorized node.
-	if via, ok := selected["dialer-proxy"]; ok && strings.TrimSpace(fmt.Sprint(via)) != "" {
-		return nil, errors.New("节点依赖其他代理，无法建立独立出口")
-	}
-	if iface != "" {
-		selected["interface-name"] = iface
+	if len(selected) != len(wanted) {
+		return nil, errors.New("指定节点不存在或名称不唯一")
 	}
 	out := map[string]any{
 		"mixed-port":   port,
@@ -92,8 +115,11 @@ func StandaloneConfigForInterface(source []byte, chosen string, port int, iface 
 		"mode":         "rule",
 		"log-level":    "warning",
 		"tun":          map[string]any{"enable": false},
-		"proxies":      []any{selected},
+		"proxies":      selected,
 		"rules":        []string{"MATCH," + chosen},
+	}
+	if group != nil {
+		out["proxy-groups"] = []poolGroup{*group}
 	}
 	b, err := yaml.Marshal(out)
 	if err != nil {
@@ -109,9 +135,7 @@ func LatencyConfig(source []byte, controllerAddr, secret, iface string) ([]byte,
 	if strings.TrimSpace(controllerAddr) == "" {
 		return nil, errors.New("测速控制地址无效")
 	}
-	var cfg struct {
-		Proxies []map[string]any `yaml:"proxies"`
-	}
+	var cfg nodeSource
 	if err := yaml.Unmarshal(source, &cfg); err != nil {
 		return nil, errors.New("无法解析节点来源")
 	}
@@ -158,6 +182,13 @@ func LatencyConfig(source []byte, controllerAddr, secret, iface string) ([]byte,
 		},
 		"proxies": proxies,
 		"rules":   []string{"MATCH,DIRECT"},
+	}
+	routes, err := cfg.pool()
+	if err != nil {
+		return nil, err
+	}
+	if routes != nil {
+		out["proxy-groups"] = routes
 	}
 	b, err := yaml.Marshal(out)
 	if err != nil {

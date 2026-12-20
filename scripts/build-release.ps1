@@ -49,7 +49,7 @@ try {
     & (Join-Path $repoRoot 'native\proxybridge\build.ps1') -OutDir $binOut -WinDivertBinDir $tempWD
 
     Write-Host "[2/5] Building ProcCageHelper.exe..." -ForegroundColor Cyan
-    go build -ldflags="-H=windowsgui -s -w" -o (Join-Path $binOut 'ProcCageHelper.exe') ./cmd/proccage-helper
+    go build -trimpath -ldflags="-H=windowsgui -s -w" -o (Join-Path $binOut 'ProcCageHelper.exe') ./cmd/proccage-helper
     if ($LASTEXITCODE -ne 0) { throw "go build ProcCageHelper.exe failed" }
 
     if (-not $SkipWailsBuild) {
@@ -61,7 +61,7 @@ try {
         } else {
             $wailsCmd = $wailsCmd.Source
         }
-        & $wailsCmd build -o ProcCage.exe -nosyncgomod
+        & $wailsCmd build -trimpath -o ProcCage.exe -nosyncgomod
         if ($LASTEXITCODE -ne 0) { throw "wails build failed" }
         Move-Item -Force (Join-Path $repoRoot 'build\bin\ProcCage.exe') (Join-Path $relDir 'ProcCage.exe')
         Remove-Item -Recurse -Force (Join-Path $repoRoot 'build\bin') -ErrorAction SilentlyContinue

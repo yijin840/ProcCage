@@ -316,6 +316,19 @@ func usable(typ string) bool {
 
 // ListNodes tries the local named pipe and loopback controller without modifying either.
 func ListNodes(cfg LocalConfig) ([]Node, error) {
+	// The dedicated core reads this same file. The controller's flat list
+	// loses the relationship between visible routes and private pool members.
+	if !cfg.Manual && cfg.SourceDir != "" {
+		if data, err := os.ReadFile(filepath.Join(cfg.SourceDir, "clash-verge.yaml")); err == nil {
+			nodes, err := StaticNodes(data)
+			if err != nil {
+				return nil, err
+			}
+			if len(nodes) > 0 && nodes[0].Type == "Fallback" {
+				return nodes, nil
+			}
+		}
+	}
 	// In manual mode the address the user supplied is tried first and only
 	// then the discovered pipes. Doing it the other way round would silently
 	// ignore the manual entry whenever a pipe happened to exist, which is the

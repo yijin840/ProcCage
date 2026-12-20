@@ -30,7 +30,7 @@ func TestIsExcludedGenericApp(t *testing.T) {
 	excluded := []string{
 		`C:\Windows\explorer.exe`,
 		`C:\Windows\System32\Taskmgr.exe`,
-		`C:\Apps\ProcCage\build\bin\ProcCage.exe`,
+		`C:\Apps\ProcCage\ProcCage.exe`,
 		`C:\Program Files\Clash Verge\clash-verge.exe`,
 		`C:\Program Files\nodejs\node.exe`,
 	}
