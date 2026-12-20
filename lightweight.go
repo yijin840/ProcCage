@@ -97,6 +97,9 @@ func (a *App) syncTransparent(allowElevation bool) (transparent.Status, error) {
 	}
 	a.proxyMu.Lock()
 	defer a.proxyMu.Unlock()
+	if a.closing.Load() {
+		return transparent.Status{}, nil
+	}
 
 	a.mu.Lock()
 	if a.cfg == nil {
@@ -613,6 +616,9 @@ func (a *App) shutdown() error {
 	if !a.closing.CompareAndSwap(false, true) {
 		return nil
 	}
+	return a.finishShutdown()
+}
+func (a *App) finishShutdown() error {
 	close(a.stopCh)
 	var proxyErr error
 	if a.proxyMgr != nil {
@@ -623,6 +629,9 @@ func (a *App) shutdown() error {
 	coreErr := a.dedicated.Stop()
 	a.dedicatedPort, a.dedicatedNode = 0, ""
 	a.dedicatedMu.Unlock()
+	if proxyErr == nil && coreErr == nil {
+		a.installPending()
+	}
 	if a.tray != nil {
 		a.tray.Stop()
 	}

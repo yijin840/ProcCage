@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"embed"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 var assets embed.FS
 
 func main() {
+	updated := waitForUpdateParent()
 	app := NewApp()
 	if logDir := filepath.Join(app.cfgDir, "logs"); os.MkdirAll(logDir, 0o700) == nil {
 		if f, err := os.OpenFile(filepath.Join(logDir, "crash.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
@@ -52,6 +54,13 @@ func main() {
 			Assets: assets,
 		},
 		OnStartup: app.startup,
+		OnDomReady: func(ctx context.Context) {
+			if !updated {
+				go app.checkUpdate(ctx)
+			} else {
+				app.updateStatus("已更新至 v" + version)
+			}
+		},
 		SingleInstanceLock: &options.SingleInstanceLock{
 			UniqueId:               instanceID,
 			OnSecondInstanceLaunch: func(options.SecondInstanceData) { app.showWindow() },

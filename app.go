@@ -24,6 +24,7 @@ import (
 	"ProcCage/internal/relay"
 	"ProcCage/internal/transparent"
 	"ProcCage/internal/tray"
+	"ProcCage/internal/update"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
@@ -148,11 +149,12 @@ type ViewState struct {
 	ProxyNeedsAuth bool   `json:"proxyNeedsAuth"`
 	ProxyError     string `json:"proxyError"`
 
-	Apps        []AppView  `json:"apps"`
-	Egress      EgressView `json:"egress"`
-	LastError   string     `json:"lastError"`
-	SilentStart bool       `json:"silentStart"`
-	Version     string     `json:"version"`
+	Apps         []AppView  `json:"apps"`
+	Egress       EgressView `json:"egress"`
+	LastError    string     `json:"lastError"`
+	SilentStart  bool       `json:"silentStart"`
+	UpdateStatus string     `json:"updateStatus"`
+	Version      string     `json:"version"`
 	// MigrationNote reports a one-time configuration consolidation.
 	MigrationNote string `json:"migrationNote"`
 }
@@ -197,10 +199,11 @@ type App struct {
 	relayUpstream int
 	// verifySeq counts channel verifications. A sample that started before a
 	// switch is discarded rather than published as the new exit.
-	verifySeq  atomic.Int64
-	stopCh     chan struct{}
-	winVisible atomic.Bool
-	closing    atomic.Bool
+	verifySeq     atomic.Int64
+	stopCh        chan struct{}
+	winVisible    atomic.Bool
+	closing       atomic.Bool
+	pendingUpdate *update.Package
 	// managed tracks the processes ProcCage launched.
 	managed       map[string]*launcher.Process
 	nativeManaged map[string]*exec.Cmd
@@ -252,7 +255,7 @@ func NewApp() *App {
 		store:         config.NewStore(cfgDir),
 		firewall:      fallback.New(),
 		proxyMgr:      transparent.NewManager(binDir, filepath.Join(cfgDir, "logs", "transparent-helper.log")),
-		state:         ViewState{Apps: []AppView{}, NodeMembers: []string{}},
+		state:         ViewState{Version: version, Apps: []AppView{}, NodeMembers: []string{}},
 		stopCh:        make(chan struct{}),
 		managed:       map[string]*launcher.Process{},
 		nativeManaged: map[string]*exec.Cmd{},

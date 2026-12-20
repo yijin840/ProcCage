@@ -430,7 +430,7 @@ function renderSettings() {
         <div class="sheet-note">核心路径变更将在下次启动核心时生效。</div>
       </div>
       <div class="card tight"><div class="card-title">出口检测</div><div class="field"><label>检测服务</label><select id="settingsService">${[['auto', '自动选择'], ['ipinfo.io', 'IPinfo'], ['1.1.1.1', 'Cloudflare'], ['ifconfig.me', 'ifconfig.me'], ['icanhazip.com', 'icanhazip.com']].map(([v, n]) => `<option value="${v}" ${(state.egressService || 'auto') === v ? 'selected' : ''}>${n}</option>`).join('')}</select></div><div class="sheet-note">切换节点后自动检测；修改服务在下次检测时生效。</div></div>
-      <div class="card tight"><div class="card-title">诊断与关于</div><div class="row-btn"><span>运行日志</span><button class="btn small" data-act="open-logs">打开日志目录</button></div><div class="row-btn"><span>版本</span><span>${esc(state.version || '1.0.0')}</span></div><div class="row-btn"><span>开源项目</span><button class="link-btn" data-act="open-github">GitHub</button></div><div class="sheet-note">需要 Windows WebView2 运行时。透明代理复用 ProxyBridge (MIT) 与 WinDivert (LGPLv3)，独立核心复用本机 Mihomo (GPLv3)。</div></div>
+      <div class="card tight"><div class="card-title">诊断与关于</div><div class="row-btn"><span>运行日志</span><button class="btn small" data-act="open-logs">打开日志目录</button></div><div class="row-btn"><span>版本</span><span>${esc(state.version || '1.0.0')}</span></div><div class="row-btn"><span>自动更新</span><span id="update-status">${esc(state.updateStatus || "启动时检查")}</span></div><div class="row-btn"><span>开源项目</span><button class="link-btn" data-act="open-github">GitHub</button></div><div class="sheet-note">需要 Windows WebView2 运行时。透明代理复用 ProxyBridge (MIT) 与 WinDivert (LGPLv3)，独立核心复用本机 Mihomo (GPLv3)。</div></div>
       ${state.lastError ? `<div class="err-bar">${esc(state.lastError)}</div>` : ''}
     </div><button class="btn primary" data-act="save-settings">保存设置</button></div>`;
 }
@@ -687,6 +687,11 @@ async function init() {
     state = { guard: 'error', guardText: '状态异常', apps: [], egress: {}, nodeMembers: [] };
     state.lastError = String(e);
   }
+  EventsOn('update-status', msg => {
+    const label = document.getElementById('update-status');
+    if (label) label.textContent = msg;
+    if (msg.includes('已就绪') || msg.startsWith('已更新至')) toast(msg);
+  });
   EventsOn('state', s => {
     const activeTag = document.activeElement && document.activeElement.tagName;
     const unchanged = JSON.stringify(state) === JSON.stringify(s);
